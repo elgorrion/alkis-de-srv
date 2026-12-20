@@ -78,19 +78,26 @@ _LAYER_EXCLUDE_HINTS: dict[LayerName, tuple[str, ...]] = {
 }
 
 
+def _is_excluded_layer(name: str, target_layer: LayerName) -> bool:
+    low = name.lower()
+    return any(ex in low for ex in _LAYER_EXCLUDE_HINTS[target_layer])
+
+
 def _name_matches_layer(name: str, target_layer: LayerName) -> bool:
     low = name.lower()
     hints = _LAYER_MATCH_HINTS[target_layer]
-    excludes = _LAYER_EXCLUDE_HINTS[target_layer]
-    return any(h in low for h in hints) and not any(ex in low for ex in excludes)
+    return any(h in low for h in hints) and not _is_excluded_layer(name, target_layer)
 
 
 def _select_ogr_layers(path: Path, target_layer: LayerName) -> list[str]:
     available = [str(row[0]) for row in pyogrio.list_layers(path)]
-    if len(available) <= 1:
-        return available
-    matched = [name for name in available if _name_matches_layer(name, target_layer)]
-    return matched if matched else available
+    allowed = [name for name in available if not _is_excluded_layer(name, target_layer)]
+    if not allowed:
+        return []
+    if len(allowed) <= 1:
+        return allowed
+    matched = [name for name in allowed if _name_matches_layer(name, target_layer)]
+    return matched if matched else allowed
 
 
 def read_ogr_path(

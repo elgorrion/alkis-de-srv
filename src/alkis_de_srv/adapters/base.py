@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -10,13 +11,18 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Iterator, Mapping
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    _fcntl = None
 
 from alkis_de_srv.config import LayerSourceConfig, StateSourceConfig
 from alkis_de_srv.models import LayerName, RawFeature
@@ -211,6 +217,20 @@ def response_version_token(resp: httpx.Response, *, content_sha256: str | None =
     return f"sha256:{digest}"
 
 
+@contextlib.contextmanager
+def _cache_file_lock(lock_path: Path) -> Generator[None]:
+    """Serialize read/publish of a (data, meta.json) cache pair across concurrent workers."""
+    if _fcntl is None:
+        yield
+        return
+    with lock_path.open("a+b") as fh:
+        _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+
+
 def download_to_cache(
     client: httpx.Client,
     url: str,
@@ -221,41 +241,46 @@ def download_to_cache(
 ) -> tuple[Path | None, Path | None, str]:
     """Stream url into cache_dir with ETag/Last-Modified revalidation and atomic writes.
 
-    Uses PID+UUID unique temp filenames so concurrent workers sharing a cache directory
-    cannot corrupt each other's downloads.
+    Uses PID+UUID unique temp filenames and a per-entry advisory lock around metadata/data
+    publication so concurrent workers sharing a cache directory never pair data B with
+    validators A.
     """
     cache_dir.mkdir(parents=True, exist_ok=True)
     if filename is not None:
         data_path = cache_dir / filename
         meta_path = data_path.with_suffix(".meta.json")
+        lock_path = data_path.with_suffix(".lock")
     else:
         url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
         suffix = Path(url.split("?", 1)[0]).suffix.lower() or ".zip"
         data_path = cache_dir / f"{url_hash}{suffix}"
         meta_path = cache_dir / f"{url_hash}.meta.json"
+        lock_path = cache_dir / f"{url_hash}.lock"
 
     req_headers: dict[str, str] = dict(extra_headers or {})
     cached_meta: dict[str, str] = {}
-    if data_path.exists() and meta_path.exists():
-        try:
-            cached_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except OSError, ValueError:
-            cached_meta = {}
-        if cached_meta.get("etag") and "If-None-Match" not in req_headers:
-            req_headers["If-None-Match"] = cached_meta["etag"]
-        if cached_meta.get("last_modified") and "If-Modified-Since" not in req_headers:
-            req_headers["If-Modified-Since"] = cached_meta["last_modified"]
+    with _cache_file_lock(lock_path):
+        if data_path.exists() and meta_path.exists():
+            try:
+                cached_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except OSError, ValueError:
+                cached_meta = {}
+            if cached_meta.get("etag") and "If-None-Match" not in req_headers:
+                req_headers["If-None-Match"] = cached_meta["etag"]
+            if cached_meta.get("last_modified") and "If-Modified-Since" not in req_headers:
+                req_headers["If-Modified-Since"] = cached_meta["last_modified"]
 
     with client.stream("GET", url, headers=req_headers) as resp:
         if resp.status_code == 304:
-            if data_path.exists():
-                if cached_meta.get("etag"):
-                    token = f"etag:{cached_meta['etag']}"
-                elif cached_meta.get("last_modified"):
-                    token = f"lm:{cached_meta['last_modified']}"
-                else:
-                    token = f"sha256:{cached_meta.get('sha256', '')}"
-                return data_path, meta_path, token
+            with _cache_file_lock(lock_path):
+                if data_path.exists():
+                    if cached_meta.get("etag"):
+                        token = f"etag:{cached_meta['etag']}"
+                    elif cached_meta.get("last_modified"):
+                        token = f"lm:{cached_meta['last_modified']}"
+                    else:
+                        token = f"sha256:{cached_meta.get('sha256', '')}"
+                    return data_path, meta_path, token
             return None, None, ""
 
         resp.raise_for_status()
@@ -268,7 +293,6 @@ def download_to_cache(
                 for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
                     fh.write(chunk)
                     hasher.update(chunk)
-            os.replace(tmp_path, data_path)
             content_hash = hasher.hexdigest()
             new_meta = {
                 "url": url,
@@ -277,7 +301,9 @@ def download_to_cache(
                 "sha256": content_hash,
             }
             tmp_meta.write_text(json.dumps(new_meta), encoding="utf-8")
-            os.replace(tmp_meta, meta_path)
+            with _cache_file_lock(lock_path):
+                os.replace(tmp_path, data_path)
+                os.replace(tmp_meta, meta_path)
         except Exception:
             tmp_path.unlink(missing_ok=True)
             tmp_meta.unlink(missing_ok=True)

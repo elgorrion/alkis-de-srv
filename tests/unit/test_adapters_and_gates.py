@@ -989,3 +989,156 @@ def test_zip_selective_extraction_sql_derived_cte_and_cli_lpt_dependencies() -> 
     assert units.index(("04", LayerName.FLURSTUECKE)) < units.index(
         ("04", LayerName.KATASTERBEZIRKE)
     )
+
+
+def test_paged_wfs_unknown_total_tightens_step_without_truncating() -> None:
+    from alkis_de_srv.adapters import PagedWfsAdapter
+
+    reg = load_sources_registry()
+    st = reg.states["05"]
+    lcfg = st.layers[LayerName.FLURSTUECKE].model_copy(
+        update={
+            "adapter": "paged_wfs",
+            "url": "https://example.org/wfs",
+            "feature_types": ["ave:Flurstueck"],
+            "page_size": 5,
+        }
+    )
+
+    def make_feature(idx: int) -> dict[str, object]:
+        return {
+            "type": "Feature",
+            "id": f"F_{idx}",
+            "properties": {"oid": f"OID_{idx}"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [
+                    [
+                        [360000 + idx * 20, 5650000],
+                        [360010 + idx * 20, 5650000],
+                        [360010 + idx * 20, 5650010],
+                        [360000 + idx * 20, 5650010],
+                        [360000 + idx * 20, 5650000],
+                    ]
+                ],
+            },
+        }
+
+    # Server silently caps at 2 features per page and omits numberMatched
+    all_items = [make_feature(i) for i in range(4)]
+    seen_starts: list[int] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        start = int(req.url.params.get("STARTINDEX", "0"))
+        count = min(int(req.url.params.get("COUNT", "5")), 2)
+        seen_starts.append(start)
+        batch = all_items[start : start + count]
+        return httpx.Response(
+            200,
+            json={"type": "FeatureCollection", "numberReturned": len(batch), "features": batch},
+        )
+
+    adapter = PagedWfsAdapter(transport=httpx.MockTransport(handler))
+    res = adapter.fetch_all(
+        land_code="05", layer=LayerName.FLURSTUECKE, state_cfg=st, layer_cfg=lcfg
+    )
+    assert len(res.features) == 4
+    assert 0 in seen_starts and 2 in seen_starts
+
+
+def test_select_ogr_layers_drops_excluded_single_layer(tmp_path: Path) -> None:
+    import numpy as np
+    import pyogrio
+    from shapely import to_wkb
+
+    from alkis_de_srv.adapters.bulk import _select_ogr_layers
+
+    gpkg = tmp_path / "only_excluded.gpkg"
+    pyogrio.raw.write(
+        str(gpkg),
+        layer="v_vg250_gem",
+        driver="GPKG",
+        geometry=np.array([to_wkb(box(360000, 5650000, 360010, 5650010))], dtype=object),
+        field_data=[np.array(["15001"], dtype=object)],
+        fields=["ARS"],
+        geometry_type="Polygon",
+        crs="EPSG:25832",
+    )
+    assert _select_ogr_layers(gpkg, LayerName.VERWALTUNGSEINHEITEN) == []
+
+
+def test_swap_failure_skips_reattach_before_detach_and_validates_invalid_fixed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uuid import uuid4
+
+    from alkis_de_srv.ingest import swap as swap_mod
+    from alkis_de_srv.models import SourceMode
+
+    reattach_called = False
+    recorded_errors: list[str] = []
+
+    def fake_reattach(*_args: object, **_kwargs: object) -> None:
+        nonlocal reattach_called
+        reattach_called = True
+
+    def fake_record_failure(*_args: object, **kwargs: object) -> None:
+        recorded_errors.append(str(kwargs.get("error_detail", "")))
+
+    class _DummyCursor:
+        def __enter__(self) -> _DummyCursor:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+    class _DummyConn:
+        def rollback(self) -> None:
+            return None
+
+        def commit(self) -> None:
+            return None
+
+        def cursor(self) -> _DummyCursor:
+            return _DummyCursor()
+
+    monkeypatch.setattr(swap_mod, "ensure_live_partition_reattached", fake_reattach)
+    monkeypatch.setattr(swap_mod, "record_run_failure", fake_record_failure)
+
+    st_cfg = load_sources_registry().states["05"]
+    lcfg = st_cfg.layers[LayerName.FLURSTUECKE]
+    dummy_conn: Any = _DummyConn()
+    swap_mod._handle_swap_failure(
+        dummy_conn,
+        exc=RuntimeError("boom before lock"),
+        run_id=uuid4(),
+        started_wall=0.0,
+        land_code="05",
+        layer=LayerName.FLURSTUECKE,
+        staging_name="flurstuecke_05_abcd",
+        partition_name="flurstuecke_05",
+        state_cfg=st_cfg,
+        layer_cfg=lcfg,
+        license_url=None,
+        source_mode=SourceMode.CENTRAL_POSTGIS,
+        prev_count=100,
+        rows_invalid_fixed=0,
+        detach_attempted=False,
+    )
+    assert not reattach_called
+    assert recorded_errors == ["RuntimeError: boom before lock"]
+
+    monkeypatch.setattr(swap_mod, "_previous_feature_count", lambda *_a, **_kw: 0)
+    with pytest.raises(ValueError, match="rows_invalid_fixed must be >= 0"):
+        swap_mod.ingest_rows_into_partition(
+            dummy_conn,
+            land_code="05",
+            layer=LayerName.FLURSTUECKE,
+            rows=[],
+            state_cfg=st_cfg,
+            layer_cfg=lcfg,
+            rows_invalid_fixed=-1,
+        )

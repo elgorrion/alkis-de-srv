@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncGenerator, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -140,13 +140,14 @@ def create_app(
             yield None
             return
         if pool is not None:
-            try:
-                with pool.connection(timeout=3.0) as conn:
-                    yield conn
-                return
-            except (psycopg.OperationalError, PoolTimeout):
-                yield None
-                return
+            with ExitStack() as stack:
+                try:
+                    conn = stack.enter_context(pool.connection(timeout=3.0))
+                except (psycopg.OperationalError, PoolTimeout):
+                    yield None
+                    return
+                yield conn
+            return
         conn: psycopg.Connection[Any] | None = None
         try:
             conn = psycopg.connect(cfg.database_url, connect_timeout=3)
@@ -559,11 +560,14 @@ def create_app(
             transport=live_transport,
         )
         skipped_raster_states: list[str] = []
+        skipped_derived_states: list[str] = []
         vector_codes: list[str] = []
         for code in codes:
             lcfg = reg.states[code].layers[layer]
             if lcfg.capability == CapabilityClass.OPEN_RASTER_NO_NUMBERS:
                 skipped_raster_states.append(code)
+            elif lcfg.capability == CapabilityClass.OPEN_VECTOR_DERIVED:
+                skipped_derived_states.append(code)
             else:
                 vector_codes.append(code)
 
@@ -637,6 +641,7 @@ def create_app(
                 "source_mode": SourceMode.LIVE_UPSTREAM.value,
                 "crs": "EPSG:25832",
                 "skipped_raster_only_states": skipped_raster_states,
+                "skipped_derived_only_states": skipped_derived_states,
                 "numberReturned": len(geojson_features),
                 "features": geojson_features,
             },

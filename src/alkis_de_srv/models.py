@@ -75,6 +75,8 @@ def default_source_mode(capability: CapabilityClass, *, lite_mode: bool = False)
     if capability == CapabilityClass.UNAVAILABLE:
         return SourceMode.UNAVAILABLE
     if lite_mode:
+        if capability == CapabilityClass.OPEN_VECTOR_DERIVED:
+            return SourceMode.UNAVAILABLE
         return SourceMode.LIVE_UPSTREAM
     if capability == CapabilityClass.OPEN_VECTOR_DERIVED:
         return SourceMode.DERIVED_SQL

@@ -469,7 +469,10 @@ class PagedWfsAdapter(SourceAdapter):
                                     effective_count = returned
                                     break
                             elif returned < req_count:
-                                if was_first and returned > 0 and page.number_matched is not None:
+                                if was_first and returned > 0:
+                                    # Unknown total + short page 0 may be an undeclared server cap
+                                    # (e.g. 5,000 when COUNT=10,000): tighten step and probe next
+                                    # page; an empty page 1 exits cleanly without truncating.
                                     effective_count = returned
                                     break
                                 done_ftype = True

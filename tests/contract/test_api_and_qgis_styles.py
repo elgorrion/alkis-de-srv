@@ -35,6 +35,28 @@ def test_central_qgis_qlr_style_and_qml_xml_are_valid() -> None:
     tree_ids = {el.attrib["id"] for el in root.findall(".//layer-tree-layer")}
     map_ids = {el.text for el in root.findall(".//maplayers/maplayer/id") if el.text}
     assert tree_ids == map_ids and len(tree_ids) == 4
+    # Outer root layer-tree-group wraps the named ALKIS group (required by QGIS 3.44 QLR loader)
+    top_group = root.find("layer-tree-group")
+    assert top_group is not None and "name" not in top_group.attrib
+    named_group = top_group.find("layer-tree-group")
+    assert named_group is not None
+    assert named_group.attrib["name"] == "ALKIS Germany (central, EPSG:25832)"
+    # Every maplayer declares non-empty <layername> and uses native OAPIF / xyzvectortiles providers
+    providers = {
+        el.findtext("id"): (el.findtext("layername"), el.findtext("provider"))
+        for el in root.findall(".//maplayers/maplayer")
+    }
+    assert providers["alkis_de_mvt"][1] == "xyzvectortiles"
+    assert providers["alkis_de_oapif_flurstuecke"][1] == "OAPIF"
+    assert providers["alkis_de_oapif_coverage"][1] == "OAPIF"
+    assert providers["alkis_by_parzellarkarte_wmts"][1] == "wms"
+    assert all(name for name, _ in providers.values())
+    # Default OAPIF polygon layers render outline-only (transparent fill) so basemaps stay visible
+    oapif_styles = [
+        opt.attrib.get("value")
+        for opt in root.findall(".//maplayers/maplayer/renderer-v2//Option[@name='style']")
+    ]
+    assert oapif_styles == ["no", "no"]
     qlr_text = qlr_resp.text
     assert "https://alkis.example.org/cadastre/tiles/mvt_alkis/" in qlr_text
     assert "https://alkis.example.org/cadastre/ogc" in qlr_text
@@ -72,6 +94,11 @@ def test_central_qgis_qlr_style_and_qml_xml_are_valid() -> None:
         "verwaltungseinheiten",
         "coverage_status",
     }.issubset(source_layers)
+    # Fill overlays default to visibility=none so user basemaps remain unobstructed
+    fill_layers = [layer for layer in style["layers"] if layer["type"] == "fill"]
+    assert fill_layers and all(
+        layer.get("layout", {}).get("visibility") == "none" for layer in fill_layers
+    )
 
     # 3. QML files parse as valid XML
     for name in ("flurstuecke", "coverage_status"):
@@ -149,6 +176,20 @@ def test_lite_profile_qlr_coverage_attributions_and_live_bbox_guard() -> None:
     assert by_state["layers"]["flurstuecke"]["capability_class"] == "open_raster_no_numbers"
     assert by_state["layers"]["flurstuecke"]["source_mode"] == "raster_proxy"
     assert by_state["layers"]["gebaeude"]["capability_class"] == "open_vector_full"
+    # Derived SQL layers have no PostGIS in lite profile and must report unavailable honestly
+    for derived_code in ("01", "04", "15"):
+        st = next(s for s in cov["states"] if s["land_code"] == derived_code)
+        assert st["layers"]["katasterbezirke"]["capability_class"] == "open_vector_derived"
+        assert st["layers"]["katasterbezirke"]["source_mode"] == "unavailable"
+
+    # Live proxy skips derived-only layers gracefully instead of failing with HTTP 502
+    derived_live = client.get(
+        "/v1/live/features/katasterbezirke?bbox=480000,5880000,480500,5880500&land_code=04"
+    )
+    assert derived_live.status_code == 200
+    derived_fc = derived_live.json()
+    assert derived_fc["skipped_derived_only_states"] == ["04"]
+    assert derived_fc["numberReturned"] == 0
 
     # Attributions for a Bavaria bbox returns Bavaria CC BY 4.0 notice
     attr = client.get("/v1/attributions?bbox=690000,5335000,691000,5336000").json()
@@ -290,3 +331,68 @@ def test_live_proxy_blocks_nested_owner_payload_with_502() -> None:
     assert bad_crs.status_code == 400
     swapped_bbox = client.get("/v1/attributions?bbox=5650000,360000,5650500,360500&crs=EPSG:25833")
     assert swapped_bbox.status_code == 400
+
+
+def test_pooled_db_connection_propagates_query_error_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import psycopg
+
+    from alkis_de_srv.api import app as app_mod
+
+    exit_exc_types: list[type[BaseException] | None] = []
+
+    class _FakeCursor:
+        def __enter__(self) -> _FakeCursor:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, *_args: object, **_kwargs: object) -> None:
+            raise psycopg.OperationalError("simulated mid-query disconnect")
+
+    class _FakeConn:
+        def cursor(self) -> _FakeCursor:
+            return _FakeCursor()
+
+    class _FakeConnCM:
+        def __enter__(self) -> _FakeConn:
+            return _FakeConn()
+
+        def __exit__(
+            self,
+            exc_type: type[BaseException] | None,
+            _exc_val: BaseException | None,
+            _exc_tb: object,
+        ) -> bool:
+            exit_exc_types.append(exc_type)
+            return False
+
+    class _FakePool:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def open(self, wait: bool = False) -> None:
+            _ = wait
+
+        def close(self) -> None:
+            pass
+
+        def connection(self, timeout: float = 3.0) -> _FakeConnCM:
+            _ = timeout
+            return _FakeConnCM()
+
+    monkeypatch.setattr(app_mod, "ConnectionPool", _FakePool)
+    settings = AppSettings(
+        alkis_profile=DeploymentProfile.CENTRAL,
+        styles_dir=Path("styles"),
+    )
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    with TestClient(
+        create_app(settings=settings, registry=registry), raise_server_exceptions=False
+    ) as client:
+        resp = client.get("/v1/search/parcels?flstkennz=051234001000010000__")
+        assert resp.status_code == 500
+    # Pool context manager must receive the OperationalError (for rollback), never None
+    assert exit_exc_types == [psycopg.OperationalError]

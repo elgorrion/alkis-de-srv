@@ -547,9 +547,10 @@ def _handle_swap_failure(
     source_mode: SourceMode,
     prev_count: int,
     rows_invalid_fixed: int,
+    detach_attempted: bool = False,
     cached_paths: Sequence[Path] | None = None,
 ) -> None:
-    """Unified failure cleanup: purge poisoned cache, drop staging, reattach live, audit."""
+    """Unified failure cleanup: purge poisoned cache, drop staging, reattach live if detached."""
     if isinstance(exc, PIIViolationError) and cached_paths:
         for cached_file in cached_paths:
             cached_file.unlink(missing_ok=True)
@@ -565,14 +566,16 @@ def _handle_swap_failure(
         cur.execute(sql.SQL("DROP TABLE IF EXISTS staging.{}").format(sql.Identifier(staging_name)))
     conn.commit()
 
-    recovery_diag = ensure_live_partition_reattached(
-        conn,
-        layer_str=str(layer),
-        partition_name=partition_name,
-        land_code=land_code,
-    )
-    if recovery_diag:
-        err_msg = f"{err_msg}; {recovery_diag}"
+    # Only touch the live partition when this run actually entered the locked detach/swap phase.
+    if detach_attempted:
+        recovery_diag = ensure_live_partition_reattached(
+            conn,
+            layer_str=str(layer),
+            partition_name=partition_name,
+            land_code=land_code,
+        )
+        if recovery_diag:
+            err_msg = f"{err_msg}; {recovery_diag}"
 
     record_run_failure(
         conn,
@@ -615,10 +618,13 @@ def finalize_and_swap_staging(
     partition_name = f"{layer_str}_{land_code}"
     old_name = f"{layer_str}_{land_code}_old_{run_id.hex[:8]}"
     lock_held = False
+    detach_attempted = False
 
     try:
         if rows_staged <= 0:
-            raise QualityGateError(f"Zero valid rows staged for {land_code}/{layer}")
+            raise QualityGateError(
+                f"Staging build for {land_code}/{layer} produced 0 rows (source empty)"
+            )
 
         if prev_count > 0:
             ratio = rows_staged / prev_count
@@ -634,15 +640,16 @@ def finalize_and_swap_staging(
         )
 
         if force_fail_before_swap:
-            raise RuntimeError("Injected failure before partition swap (safety test)")
+            raise RuntimeError("Intentional pre-swap failure (safety test)")
 
         _acquire_swap_lock(conn, layer_str)
         lock_held = True
         sweep_orphan_old_tables(conn, land_code=land_code, layer=layer)
+        detach_attempted = True
         detach_live_partition_safely(conn, layer_str=layer_str, partition_name=partition_name)
 
         if force_fail_after_detach:
-            raise RuntimeError("Injected failure after DETACH CONCURRENTLY (recovery test)")
+            raise RuntimeError("Intentional post-detach failure (recovery test)")
 
         now = datetime.now(UTC)
         duration_s = time.monotonic() - started_wall
@@ -760,6 +767,7 @@ def finalize_and_swap_staging(
                 source_mode=source_mode,
                 prev_count=prev_count,
                 rows_invalid_fixed=rows_invalid_fixed,
+                detach_attempted=detach_attempted,
                 cached_paths=cached_paths,
             )
         finally:
@@ -851,6 +859,8 @@ def ingest_rows_into_partition(
     prev_count = _previous_feature_count(conn, land_code, layer)
 
     try:
+        if rows_invalid_fixed < 0:
+            raise ValueError(f"rows_invalid_fixed must be >= 0, got {rows_invalid_fixed}")
         ref_boundary = load_reference_boundary(conn, land_code) if enforce_state_bounds else None
         validated, _report = run_quality_gates(
             rows,
