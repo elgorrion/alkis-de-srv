@@ -295,9 +295,10 @@ class PagedWfsAdapter(SourceAdapter):
     def __init__(
         self,
         *,
-        page_size: int = 5_000,
+        page_size: int = 10_000,
         max_pages: int | None = None,
         max_features: int | None = None,
+        max_http_workers: int = 4,
         prefer_json: bool = True,
         timeout_s: float = 60.0,
         user_agent: str = "alkis-de-srv/0.1.0",
@@ -307,6 +308,7 @@ class PagedWfsAdapter(SourceAdapter):
         self.page_size = page_size
         self.max_pages = max_pages
         self.max_features = max_features
+        self.max_http_workers = max(1, max_http_workers)
         self.prefer_json = prefer_json
 
     def iter_features(
@@ -327,6 +329,8 @@ class PagedWfsAdapter(SourceAdapter):
         effective_count = min(self.page_size, layer_cfg.count_default or self.page_size)
         auth = resolve_basic_auth(layer_cfg.env_basic_auth) if layer_cfg.env_basic_auth else None
         yielded_total = 0
+        url = layer_cfg.url
+        http_workers = 1 if self.transport is not None else self.max_http_workers
 
         with build_http_client(
             timeout_s=self.timeout_s,
@@ -334,70 +338,144 @@ class PagedWfsAdapter(SourceAdapter):
             auth=auth,
             transport=self.transport,
         ) as client:
+
+            def _fetch_page(
+                ftype: str, si: int, count: int, use_json_flag: bool
+            ) -> tuple[WfsPage, bool]:
+                params: dict[str, str | int] = {
+                    "SERVICE": "WFS",
+                    "VERSION": "2.0.0",
+                    "REQUEST": "GetFeature",
+                    "TYPENAMES": ftype,
+                    "COUNT": count,
+                    "STARTINDEX": si,
+                    "SRSNAME": state_cfg.native_crs,
+                }
+                if use_json_flag:
+                    params["OUTPUTFORMAT"] = "application/json"
+                resp = get_with_retry(client, url, params=params)
+                if use_json_flag and (
+                    resp.status_code >= 400 or not resp.content.lstrip().startswith(b"{")
+                ):
+                    # Server does not support GeoJSON (e.g. BW/SL/RP GML 3.2) -> fallback to GML
+                    use_json_flag = False
+                    params.pop("OUTPUTFORMAT", None)
+                    resp = get_with_retry(client, url, params=params)
+                resp.raise_for_status()
+                page = parse_wfs_response(
+                    resp.content,
+                    default_crs=state_cfg.native_crs,
+                    feature_type=ftype,
+                    content_type=resp.headers.get("content-type", ""),
+                )
+                return page, use_json_flag
+
             for ftype in feature_types:
                 start_index = 0
                 use_json = self.prefer_json
                 page_num = 0
                 known_matched: int | None = None
-                while self.max_pages is None or page_num < self.max_pages:
-                    page_num += 1
-                    remaining = (
-                        self.max_features - yielded_total
-                        if self.max_features is not None
-                        else effective_count
-                    )
-                    if remaining <= 0:
-                        return
-                    req_count = min(effective_count, remaining)
-                    params: dict[str, str | int] = {
-                        "SERVICE": "WFS",
-                        "VERSION": "2.0.0",
-                        "REQUEST": "GetFeature",
-                        "TYPENAMES": ftype,
-                        "COUNT": req_count,
-                        "STARTINDEX": start_index,
-                        "SRSNAME": state_cfg.native_crs,
-                    }
-                    if use_json:
-                        params["OUTPUTFORMAT"] = "application/json"
-                    resp = get_with_retry(client, layer_cfg.url, params=params)
-                    if use_json and (
-                        resp.status_code >= 400
-                        or not resp.content.lstrip().startswith(b"{")
-                    ):
-                        # Server does not support GeoJSON (e.g. BW/SL GML 3.2) -> fallback to GML
-                        use_json = False
-                        params.pop("OUTPUTFORMAT", None)
-                        resp = get_with_retry(client, layer_cfg.url, params=params)
-                    resp.raise_for_status()
-                    page = parse_wfs_response(
-                        resp.content,
-                        default_crs=state_cfg.native_crs,
-                        feature_type=ftype,
-                        content_type=resp.headers.get("content-type", ""),
-                    )
-                    if page.number_matched is not None:
-                        known_matched = page.number_matched
-                    for feat in page.features:
-                        yield feat
-                        yielded_total += 1
-                        if self.max_features is not None and yielded_total >= self.max_features:
+                first_page = True
+
+                with ThreadPoolExecutor(max_workers=http_workers) as pool:
+                    while self.max_pages is None or page_num < self.max_pages:
+                        remaining = (
+                            self.max_features - yielded_total
+                            if self.max_features is not None
+                            else None
+                        )
+                        if remaining is not None and remaining <= 0:
                             return
-                    returned = page.number_returned
-                    start_index += returned
-                    if returned == 0:
-                        if known_matched is not None and start_index < known_matched:
-                            raise AdapterError(
-                                f"WFS paging for {land_code}/{layer} ({ftype}) terminated "
-                                f"prematurely: received {start_index} of {known_matched} "
-                                "matched features"
-                            )
-                        break
-                    if known_matched is not None:
-                        if start_index >= known_matched:
+
+                        # Probe page 0 sequentially to lock GeoJSON vs GML and read numberMatched.
+                        wave_pages = 1 if (first_page or http_workers == 1) else http_workers
+                        if self.max_pages is not None:
+                            wave_pages = min(wave_pages, self.max_pages - page_num)
+                        if wave_pages <= 0:
                             break
-                    elif returned < req_count:
-                        break
+
+                        req_specs: list[tuple[int, int]] = []
+                        cursor = start_index
+                        rem_budget = remaining
+                        for _ in range(wave_pages):
+                            if known_matched is not None and cursor >= known_matched:
+                                break
+                            if rem_budget is not None and rem_budget <= 0:
+                                break
+                            req_count = (
+                                min(effective_count, rem_budget)
+                                if rem_budget is not None
+                                else effective_count
+                            )
+                            req_specs.append((cursor, req_count))
+                            cursor += req_count
+                            if rem_budget is not None:
+                                rem_budget -= req_count
+                        if not req_specs:
+                            break
+
+                        if len(req_specs) == 1:
+                            si0, cnt0 = req_specs[0]
+                            p0, use_json = _fetch_page(ftype, si0, cnt0, use_json)
+                            wave_results = [(cnt0, p0)]
+                        else:
+                            fetched = list(
+                                pool.map(
+                                    lambda sp, ft=ftype, uj=use_json: _fetch_page(
+                                        ft, sp[0], sp[1], uj
+                                    ),
+                                    req_specs,
+                                )
+                            )
+                            wave_results = [
+                                (req_specs[i][1], fetched[i][0]) for i in range(len(req_specs))
+                            ]
+                            if any(not item[1] for item in fetched):
+                                use_json = False
+
+                        was_first = first_page
+                        first_page = False
+                        done_ftype = False
+                        for req_count, page in wave_results:
+                            page_num += 1
+                            if page.number_matched is not None:
+                                known_matched = page.number_matched
+                            for feat in page.features:
+                                yield feat
+                                yielded_total += 1
+                                if (
+                                    self.max_features is not None
+                                    and yielded_total >= self.max_features
+                                ):
+                                    return
+                            returned = page.number_returned
+                            start_index += returned
+                            if returned == 0:
+                                if known_matched is not None and start_index < known_matched:
+                                    raise AdapterError(
+                                        f"WFS paging for {land_code}/{layer} ({ftype}) terminated "
+                                        f"prematurely: received {start_index} of {known_matched} "
+                                        "matched features"
+                                    )
+                                done_ftype = True
+                                break
+                            if known_matched is not None:
+                                if start_index >= known_matched:
+                                    done_ftype = True
+                                    break
+                                if returned < req_count:
+                                    # Server enforced a lower internal page cap than COUNT ->
+                                    # tighten step and re-align next wave to exact start_index.
+                                    effective_count = returned
+                                    break
+                            elif returned < req_count:
+                                if was_first and returned > 0 and page.number_matched is not None:
+                                    effective_count = returned
+                                    break
+                                done_ftype = True
+                                break
+                        if done_ftype:
+                            break
 
     def probe(self, *, layer_cfg: LayerSourceConfig) -> dict[str, Any]:
         return _probe_wfs_capabilities(self, layer_cfg=layer_cfg)
