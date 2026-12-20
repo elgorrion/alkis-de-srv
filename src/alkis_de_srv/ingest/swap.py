@@ -19,88 +19,26 @@ from shapely.geometry.base import BaseGeometry
 
 from alkis_de_srv.config import LayerSourceConfig, StateSourceConfig
 from alkis_de_srv.ingest.gates import QualityGateError, run_quality_gates
-from alkis_de_srv.models import CapabilityClass, LayerName, RawFeature, SourceMode
+from alkis_de_srv.models import (
+    LAYER_COLUMN_ORDER,
+    LAYER_PK_COLUMNS,
+    LayerName,
+    RawFeature,
+    SourceMode,
+    default_source_mode,
+)
 from alkis_de_srv.normalize import PIIViolationError, normalize_batch
 from alkis_de_srv.normalize.crs import prepare_buffered_boundary
 
-LAYER_COLUMN_ORDER: dict[LayerName, tuple[str, ...]] = {
-    LayerName.FLURSTUECKE: (
-        "land_code",
-        "flstkennz",
-        "land_name",
-        "gemarkung_code",
-        "gemarkung_name",
-        "flur_code",
-        "zaehler",
-        "nenner",
-        "flurstueck_label",
-        "amtliche_flaeche",
-        "gemeinde_code",
-        "gemeinde_name",
-        "lagebezeichnung",
-        "nutzungsart_text",
-        "source_oid",
-        "source_updated_at",
-        "ingested_at",
-        "geom",
-        "label_pt",
-    ),
-    LayerName.GEBAEUDE: (
-        "land_code",
-        "source_oid",
-        "gebaeude_funktion",
-        "nutzung_text",
-        "geschosse",
-        "gemeinde_code",
-        "gemeinde_name",
-        "lagebezeichnung",
-        "source_updated_at",
-        "ingested_at",
-        "geom",
-    ),
-    LayerName.NUTZUNG: (
-        "land_code",
-        "source_oid",
-        "nutzungsart_gruppe",
-        "nutzungsart",
-        "bezeichnung",
-        "name",
-        "source_updated_at",
-        "ingested_at",
-        "geom",
-    ),
-    LayerName.KATASTERBEZIRKE: (
-        "land_code",
-        "bezirk_typ",
-        "schluessel",
-        "name",
-        "gemeinde_code",
-        "gemeinde_name",
-        "source_oid",
-        "source_updated_at",
-        "ingested_at",
-        "geom",
-        "label_pt",
-    ),
-    LayerName.VERWALTUNGSEINHEITEN: (
-        "land_code",
-        "ebene",
-        "schluessel",
-        "name",
-        "source_oid",
-        "source_updated_at",
-        "ingested_at",
-        "geom",
-        "label_pt",
-    ),
-}
-
-LAYER_PK_COLUMNS: dict[LayerName, tuple[str, ...]] = {
-    LayerName.FLURSTUECKE: ("land_code", "flstkennz", "source_oid"),
-    LayerName.GEBAEUDE: ("land_code", "source_oid"),
-    LayerName.NUTZUNG: ("land_code", "source_oid"),
-    LayerName.KATASTERBEZIRKE: ("land_code", "bezirk_typ", "schluessel", "source_oid"),
-    LayerName.VERWALTUNGSEINHEITEN: ("land_code", "ebene", "schluessel", "source_oid"),
+_LOGGER = logging.getLogger(__name__)
+_GEOM_COLUMNS: frozenset[str] = frozenset({"geom", "label_pt"})
+_PG_DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(ms|s|min|h|d)?$", re.IGNORECASE)
+_PG_UNIT_TO_SECONDS = {
+    "ms": 0.001,
+    "s": 1.0,
+    "min": 60.0,
+    "h": 3600.0,
+    "d": 86400.0,
 }
 
 
@@ -128,12 +66,24 @@ def apply_migrations(conn: psycopg.Connection[Any], sql_dir: Path = Path("sql"))
     return applied
 
 
-def sweep_orphan_old_tables(conn: psycopg.Connection[Any]) -> list[str]:
-    """Drop only detached alkis-de-srv partition backups matching canonical *_old_<hex8> names."""
-    pattern = (
-        "^(flurstuecke|gebaeude|nutzung|katasterbezirke|verwaltungseinheiten)"
-        "_(0[1-9]|1[0-6])_old_[0-9a-f]{8}$"
-    )
+def sweep_orphan_old_tables(
+    conn: psycopg.Connection[Any],
+    *,
+    land_code: str | None = None,
+    layer: LayerName | None = None,
+) -> list[str]:
+    """Drop detached alkis-de-srv partition backups matching canonical *_old_<hex8> names.
+
+    When ``land_code`` and ``layer`` are supplied, sweeps only backups for that partition
+    (safe inside a per-layer swap lock without racing unrelated parallel workers).
+    """
+    if land_code is not None and layer is not None:
+        pattern = f"^{re.escape(str(layer))}_{re.escape(land_code)}_old_[0-9a-f]{{8}}$"
+    else:
+        pattern = (
+            "^(flurstuecke|gebaeude|nutzung|katasterbezirke|verwaltungseinheiten)"
+            "_(0[1-9]|1[0-6])_old_[0-9a-f]{8}$"
+        )
     dropped: list[str] = []
     with conn.cursor() as cur:
         cur.execute(
@@ -147,12 +97,53 @@ def sweep_orphan_old_tables(conn: psycopg.Connection[Any]) -> list[str]:
               AND NOT EXISTS (
                   SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid
               )
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_locks l
+                  WHERE l.relation = c.oid AND l.pid <> pg_backend_pid()
+              )
             """,
             (pattern,),
         )
         names = [row[0] for row in cur.fetchall()]
         for name in names:
             cur.execute(sql.SQL("DROP TABLE IF EXISTS public.{}").format(sql.Identifier(name)))
+            dropped.append(name)
+    conn.commit()
+    return dropped
+
+
+def sweep_orphan_staging_tables(conn: psycopg.Connection[Any]) -> list[str]:
+    """Drop unlocked staging.* tables left behind by crashed (SIGKILL/OOM) ingestor runs."""
+    pattern = (
+        "^(flurstuecke|gebaeude|nutzung|katasterbezirke|verwaltungseinheiten)"
+        "_(0[1-9]|1[0-6])_[0-9a-f]{8}$"
+    )
+    dropped: list[str] = []
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.relname
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'staging'
+              AND c.relkind = 'r'
+              AND c.relname ~ %s
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_locks l
+                  WHERE l.relation = c.oid AND l.pid <> pg_backend_pid()
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM meta.ingestion_runs r
+                  WHERE r.status = 'running'
+                    AND c.relname = r.layer_name || '_' || r.land_code || '_' ||
+                        substr(replace(r.run_id::text, '-', ''), 1, 8)
+              )
+            """,
+            (pattern,),
+        )
+        names = [row[0] for row in cur.fetchall()]
+        for name in names:
+            cur.execute(sql.SQL("DROP TABLE IF EXISTS staging.{}").format(sql.Identifier(name)))
             dropped.append(name)
     conn.commit()
     return dropped
@@ -259,17 +250,6 @@ def record_run_failure(
     conn.commit()
 
 
-_PG_DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(ms|s|min|h|d)?$", re.IGNORECASE)
-_LOGGER = logging.getLogger(__name__)
-_PG_UNIT_TO_SECONDS = {
-    "ms": 0.001,
-    "s": 1.0,
-    "min": 60.0,
-    "h": 3600.0,
-    "d": 86400.0,
-}
-
-
 def _parse_pg_timeout_seconds(raw: str | None) -> float:
     if not raw:
         return 0.0
@@ -295,6 +275,7 @@ def _current_statement_timeout_seconds(conn: psycopg.Connection[Any]) -> float:
 def _has_blocking_reader(
     conn: psycopg.Connection[Any], layer_str: str, partition_name: str
 ) -> bool:
+    """Return True iff another session holds a lock on the target live table or partition."""
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -306,12 +287,6 @@ def _has_blocking_reader(
                 )
                   AND l.pid <> pg_backend_pid()
                   AND l.relation IN (to_regclass(%s), to_regclass(%s))
-            ) OR EXISTS (
-                SELECT 1
-                FROM pg_stat_activity a
-                WHERE a.datname = current_database()
-                  AND a.pid <> pg_backend_pid()
-                  AND a.backend_xmin IS NOT NULL
             )
             """,
             (f"public.{layer_str}", f"public.{partition_name}"),
@@ -456,13 +431,8 @@ def _previous_feature_count(conn: psycopg.Connection[Any], land_code: str, layer
             (land_code, str(layer)),
         )
         row = cur.fetchone()
-        return int(row[0]) if row and row[0] is not None else 0
-
-
-def _partition_is_attached(
-    conn: psycopg.Connection[Any], parent_table: str, partition_name: str
-) -> bool:
-    return _partition_attach_state(conn, parent_table, partition_name) == "attached"
+    conn.commit()
+    return int(row[0]) if row and row[0] is not None else 0
 
 
 def _table_exists(conn: psycopg.Connection[Any], schema: str, table_name: str) -> bool:
@@ -479,155 +449,203 @@ def _table_exists(conn: psycopg.Connection[Any], schema: str, table_name: str) -
         return cur.fetchone() is not None
 
 
-def _serialize_cell(value: Any) -> Any:
-    if isinstance(value, BaseGeometry):
-        # PostGIS EWKB hex with explicit canonical EPSG:25832 SRID (much faster than EWKT)
-        return to_wkb(set_srid(value, 25832), hex=True, include_srid=True)
-    return value
+def _serialize_geom(value: Any) -> Any:
+    if value is None:
+        return None
+    return to_wkb(set_srid(value, 25832), hex=True, include_srid=True)
 
 
-def _build_staging_indexes(
-    cur: psycopg.Cursor[Any],
+def _acquire_swap_lock(conn: psycopg.Connection[Any], layer_str: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_lock(hashtext(%s))", (f"alkis_swap_{layer_str}",))
+    conn.commit()
+
+
+def _release_swap_lock(conn: psycopg.Connection[Any], layer_str: str) -> None:
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_unlock(hashtext(%s))", (f"alkis_swap_{layer_str}",))
+        conn.commit()
+    except psycopg.Error:
+        conn.rollback()
+
+
+def _build_staging_indexes_and_analyze(
+    conn: psycopg.Connection[Any],
     *,
     layer: LayerName,
     staging_name: str,
     land_code: str,
 ) -> None:
+    """Build PK, CHECK constraint, GiST/B-tree indexes, and ANALYZE, committing per step.
+
+    Committing after each DDL step keeps transaction lifetimes short so parallel workers'
+    DETACH PARTITION CONCURRENTLY calls are never stalled by an unrelated long snapshot.
+    """
     pk_cols = sql.SQL(", ").join(sql.Identifier(c) for c in LAYER_PK_COLUMNS[layer])
-    cur.execute(
+    stmts: list[sql.Composed] = [
         sql.SQL("ALTER TABLE staging.{} ADD PRIMARY KEY ({})").format(
             sql.Identifier(staging_name), pk_cols
-        )
-    )
-    cur.execute(
+        ),
         sql.SQL("ALTER TABLE staging.{} ADD CONSTRAINT {} CHECK (land_code = {})").format(
             sql.Identifier(staging_name),
             sql.Identifier(f"chk_{staging_name}_land"),
             sql.Literal(land_code),
-        )
-    )
-    cur.execute(
+        ),
         sql.SQL("CREATE INDEX {} ON staging.{} USING GIST (geom)").format(
             sql.Identifier(f"idx_{staging_name}_geom"),
             sql.Identifier(staging_name),
-        )
-    )
+        ),
+    ]
     if "label_pt" in LAYER_COLUMN_ORDER[layer]:
-        cur.execute(
+        stmts.append(
             sql.SQL("CREATE INDEX {} ON staging.{} USING GIST (label_pt)").format(
                 sql.Identifier(f"idx_{staging_name}_label_pt"),
                 sql.Identifier(staging_name),
             )
         )
     if layer == LayerName.FLURSTUECKE:
-        cur.execute(
+        stmts.append(
             sql.SQL("CREATE INDEX {} ON staging.{} (flstkennz)").format(
                 sql.Identifier(f"idx_{staging_name}_flstkennz"),
                 sql.Identifier(staging_name),
             )
         )
-        cur.execute(
+        stmts.append(
             sql.SQL("CREATE INDEX {} ON staging.{} (gemarkung_code, zaehler, nenner)").format(
                 sql.Identifier(f"idx_{staging_name}_gmk_zae_nen"),
                 sql.Identifier(staging_name),
             )
         )
+    stmts.append(sql.SQL("ANALYZE staging.{}").format(sql.Identifier(staging_name)))
+
+    for stmt in stmts:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(stmt)
+            conn.commit()
+        except psycopg.errors.UniqueViolation as uexc:
+            conn.rollback()
+            raise QualityGateError(
+                f"Duplicate canonical PK keys in staged {land_code}/{layer}: {uexc}"
+            ) from uexc
 
 
-def ingest_rows_into_partition(
+def _handle_swap_failure(
     conn: psycopg.Connection[Any],
     *,
-    rows: Sequence[dict[str, Any]],
+    exc: Exception,
+    run_id: uuid.UUID,
+    started_wall: float,
     land_code: str,
     layer: LayerName,
+    staging_name: str,
+    partition_name: str,
     state_cfg: StateSourceConfig,
     layer_cfg: LayerSourceConfig,
-    license_url: str | None = None,
-    rows_invalid_fixed: int = 0,
-    etag_or_hash: str | None = None,
-    source_mode: SourceMode = SourceMode.CENTRAL_POSTGIS,
-    allow_deduplicate: bool = False,
-    enforce_state_bounds: bool = True,
-    force_fail_before_swap: bool = False,
-    force_fail_after_detach: bool = False,
-    run_id: uuid.UUID | None = None,
-) -> PartitionSwapResult:
-    """Stage normalized rows, run quality gates, build indexes, and atomically swap partition.
-
-    On any error (including after DETACH CONCURRENTLY), drops the staging table, restores
-    live partition attachment if detached, records failed status in meta.*, and leaves live
-    data intact.
-    """
-    started_wall = time.monotonic()
-    effective_run_id = run_id or uuid.uuid4()
-    run_short = effective_run_id.hex[:8]
-    layer_str = str(layer)
-    staging_name = f"{layer_str}_{land_code}_{run_short}"
-    partition_name = f"{layer_str}_{land_code}"
-    old_name = f"{layer_str}_{land_code}_old_{run_short}"
-
-    sweep_orphan_old_tables(conn)
-    record_run_start(
-        conn,
-        run_id=effective_run_id,
-        land_code=land_code,
-        layer=layer,
-        etag_or_hash=etag_or_hash,
+    license_url: str | None,
+    source_mode: SourceMode,
+    prev_count: int,
+    rows_invalid_fixed: int,
+    cached_paths: Sequence[Path] | None = None,
+) -> None:
+    """Unified failure cleanup: purge poisoned cache, drop staging, reattach live, audit."""
+    if isinstance(exc, PIIViolationError) and cached_paths:
+        for cached_file in cached_paths:
+            cached_file.unlink(missing_ok=True)
+    conn.rollback()
+    duration_s = time.monotonic() - started_wall
+    err_msg = (
+        f"PIIViolationError: Zero-PII gate blocked upstream payload ({land_code}/{layer})"
+        if isinstance(exc, PIIViolationError)
+        else f"{type(exc).__name__}: {exc}"
     )
 
-    prev_count = _previous_feature_count(conn, land_code, layer)
-    ref_boundary = load_reference_boundary(conn, land_code) if enforce_state_bounds else None
-    cols = LAYER_COLUMN_ORDER[layer]
+    with conn.cursor() as cur:
+        cur.execute(sql.SQL("DROP TABLE IF EXISTS staging.{}").format(sql.Identifier(staging_name)))
+    conn.commit()
+
+    recovery_diag = ensure_live_partition_reattached(
+        conn,
+        layer_str=str(layer),
+        partition_name=partition_name,
+        land_code=land_code,
+    )
+    if recovery_diag:
+        err_msg = f"{err_msg}; {recovery_diag}"
+
+    record_run_failure(
+        conn,
+        run_id=run_id,
+        land_code=land_code,
+        layer=layer,
+        state_cfg=state_cfg,
+        layer_cfg=layer_cfg,
+        license_url=license_url,
+        source_mode=source_mode,
+        prev_count=prev_count,
+        rows_invalid_fixed=rows_invalid_fixed,
+        duration_s=duration_s,
+        error_detail=err_msg,
+    )
+
+
+def finalize_and_swap_staging(
+    conn: psycopg.Connection[Any],
+    *,
+    run_id: uuid.UUID,
+    started_wall: float,
+    land_code: str,
+    layer: LayerName,
+    staging_name: str,
+    rows_staged: int,
+    rows_invalid_fixed: int,
+    max_stand_date: date | None,
+    prev_count: int,
+    state_cfg: StateSourceConfig,
+    layer_cfg: LayerSourceConfig,
+    license_url: str | None,
+    source_mode: SourceMode,
+    force_fail_before_swap: bool = False,
+    force_fail_after_detach: bool = False,
+    cached_paths: Sequence[Path] | None = None,
+) -> PartitionSwapResult:
+    """Single canonical gate -> index+ANALYZE -> advisory-locked swap -> cleanup pipeline."""
+    layer_str = str(layer)
+    partition_name = f"{layer_str}_{land_code}"
+    old_name = f"{layer_str}_{land_code}_old_{run_id.hex[:8]}"
+    lock_held = False
 
     try:
-        if rows_invalid_fixed < 0:
-            raise ValueError(f"rows_invalid_fixed must be >= 0, got {rows_invalid_fixed}")
+        if rows_staged <= 0:
+            raise QualityGateError(f"Zero valid rows staged for {land_code}/{layer}")
 
-        validated_rows, _report = run_quality_gates(
-            rows,
-            layer=layer,
-            land_code=land_code,
-            state_cfg=state_cfg,
-            previous_feature_count=prev_count,
-            min_retention_ratio=layer_cfg.min_retention_ratio,
-            allow_deduplicate=allow_deduplicate,
-            enforce_state_bounds=enforce_state_bounds,
-            reference_boundary=ref_boundary,
+        if prev_count > 0:
+            ratio = rows_staged / prev_count
+            if ratio < layer_cfg.min_retention_ratio:
+                raise QualityGateError(
+                    f"Non-regression count gate failed for {land_code}/{layer}: "
+                    f"staged={rows_staged} vs previous={prev_count} "
+                    f"(ratio={ratio:.3f} < {layer_cfg.min_retention_ratio:.2f})"
+                )
+
+        _build_staging_indexes_and_analyze(
+            conn, layer=layer, staging_name=staging_name, land_code=land_code
         )
 
-        # 1. Create staging table matching parent columns/constraints (excluding indexes)
-        with conn.cursor() as cur:
-            cur.execute(
-                sql.SQL(
-                    "CREATE TABLE staging.{} "
-                    "(LIKE public.{} INCLUDING DEFAULTS INCLUDING CONSTRAINTS)"
-                ).format(sql.Identifier(staging_name), sql.Identifier(layer_str))
-            )
-
-            col_idents = sql.SQL(", ").join(sql.Identifier(c) for c in cols)
-            copy_sql = sql.SQL("COPY staging.{} ({}) FROM STDIN").format(
-                sql.Identifier(staging_name), col_idents
-            )
-            with cur.copy(copy_sql) as copy:
-                for row in validated_rows:
-                    copy.write_row(tuple(_serialize_cell(row.get(c)) for c in cols))
-
-            # 2. Build PK & GiST indexes on staging table BEFORE touching live partition
-            _build_staging_indexes(cur, layer=layer, staging_name=staging_name, land_code=land_code)
-        conn.commit()
-
         if force_fail_before_swap:
-            raise RuntimeError("Intentional pre-swap failure injected for isolation verification")
+            raise RuntimeError("Injected failure before partition swap (safety test)")
 
-        # 3. Lock-aware DETACH PARTITION CONCURRENTLY (with pending-detach finalize support)
+        _acquire_swap_lock(conn, layer_str)
+        lock_held = True
+        sweep_orphan_old_tables(conn, land_code=land_code, layer=layer)
         detach_live_partition_safely(conn, layer_str=layer_str, partition_name=partition_name)
 
-        # 4. Single short transaction: rename old aside -> promote staging -> ATTACH -> update meta
-        stand_dates = [r["source_updated_at"] for r in validated_rows if r.get("source_updated_at")]
-        stand_date = max(stand_dates) if stand_dates else None
+        if force_fail_after_detach:
+            raise RuntimeError("Injected failure after DETACH CONCURRENTLY (recovery test)")
+
         now = datetime.now(UTC)
         duration_s = time.monotonic() - started_wall
-
         with conn.transaction(), conn.cursor() as cur:
             if _table_exists(conn, "public", partition_name):
                 cur.execute(
@@ -654,10 +672,6 @@ def ingest_rows_into_partition(
                     sql.Literal(land_code),
                 )
             )
-            if force_fail_after_detach:
-                raise RuntimeError(
-                    "Intentional post-detach failure injected for re-attach recovery verification"
-                )
             cur.execute(
                 """
                 INSERT INTO meta.state_layer_status (
@@ -690,10 +704,10 @@ def ingest_rows_into_partition(
                     layer_str,
                     str(layer_cfg.capability),
                     str(source_mode),
-                    stand_date,
+                    max_stand_date,
                     now,
                     now,
-                    len(validated_rows),
+                    rows_staged,
                     layer_cfg.url,
                     state_cfg.license_id,
                     license_url,
@@ -710,74 +724,186 @@ def ingest_rows_into_partition(
                     duration_s = %s
                 WHERE run_id = %s
                 """,
-                (now, len(validated_rows), rows_invalid_fixed, duration_s, effective_run_id),
+                (now, rows_staged, rows_invalid_fixed, duration_s, run_id),
             )
 
-        # 5. Post-commit cleanup of detached old partition
+        _release_swap_lock(conn, layer_str)
+        lock_held = False
+
         with conn.cursor() as cur:
             cur.execute(sql.SQL("DROP TABLE IF EXISTS public.{}").format(sql.Identifier(old_name)))
         conn.commit()
 
         return PartitionSwapResult(
-            run_id=effective_run_id,
+            run_id=run_id,
             land_code=land_code,
             layer=layer,
             status="ok",
-            rows_staged=len(validated_rows),
+            rows_staged=rows_staged,
             rows_invalid_fixed=rows_invalid_fixed,
             duration_s=duration_s,
         )
-
     except Exception as exc:
-        conn.rollback()
-        duration_s = time.monotonic() - started_wall
-        err_msg = f"{type(exc).__name__}: {exc}"
-
-        with conn.cursor() as cur:
-            cur.execute(
-                sql.SQL("DROP TABLE IF EXISTS staging.{}").format(sql.Identifier(staging_name))
+        try:
+            _handle_swap_failure(
+                conn,
+                exc=exc,
+                run_id=run_id,
+                started_wall=started_wall,
+                land_code=land_code,
+                layer=layer,
+                staging_name=staging_name,
+                partition_name=partition_name,
+                state_cfg=state_cfg,
+                layer_cfg=layer_cfg,
+                license_url=license_url,
+                source_mode=source_mode,
+                prev_count=prev_count,
+                rows_invalid_fixed=rows_invalid_fixed,
+                cached_paths=cached_paths,
             )
-        conn.commit()
+        finally:
+            if lock_held:
+                _release_swap_lock(conn, layer_str)
+        raise
 
-        recovery_diag = ensure_live_partition_reattached(
-            conn,
-            layer_str=layer_str,
-            partition_name=partition_name,
-            land_code=land_code,
+
+def _copy_rows_into_staging(
+    conn: psycopg.Connection[Any],
+    *,
+    staging_name: str,
+    layer: LayerName,
+    rows: Sequence[dict[str, Any]],
+) -> date | None:
+    """COPY normalized rows into staging.<staging_name> and return max source_updated_at."""
+    cols = LAYER_COLUMN_ORDER[layer]
+    col_idents = sql.SQL(", ").join(sql.Identifier(c) for c in cols)
+    copy_sql = sql.SQL("COPY staging.{} ({}) FROM STDIN").format(
+        sql.Identifier(staging_name), col_idents
+    )
+    col_specs = [(c, c in _GEOM_COLUMNS) for c in cols]
+    max_stand_date: date | None = None
+
+    with conn.cursor() as cur:
+        cur.execute("SET LOCAL synchronous_commit = off")
+        with cur.copy(copy_sql) as copy:
+            for row in rows:
+                sdate = row.get("source_updated_at")
+                if isinstance(sdate, date) and (
+                    max_stand_date is None or sdate > max_stand_date
+                ):
+                    max_stand_date = sdate
+                copy.write_row(
+                    tuple(
+                        _serialize_geom(row.get(c)) if is_geom else row.get(c)
+                        for c, is_geom in col_specs
+                    )
+                )
+    conn.commit()
+    return max_stand_date
+
+
+def _create_staging_table(
+    conn: psycopg.Connection[Any], *, staging_name: str, layer_str: str
+) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            sql.SQL(
+                "CREATE TABLE staging.{} "
+                "(LIKE public.{} INCLUDING DEFAULTS INCLUDING CONSTRAINTS)"
+            ).format(sql.Identifier(staging_name), sql.Identifier(layer_str))
         )
-        if recovery_diag:
-            err_msg = f"{err_msg}; {recovery_diag}"
+    conn.commit()
 
-        record_run_failure(
+
+def ingest_rows_into_partition(
+    conn: psycopg.Connection[Any],
+    *,
+    rows: Sequence[dict[str, Any]],
+    land_code: str,
+    layer: LayerName,
+    state_cfg: StateSourceConfig,
+    layer_cfg: LayerSourceConfig,
+    license_url: str | None = None,
+    rows_invalid_fixed: int = 0,
+    etag_or_hash: str | None = None,
+    source_mode: SourceMode = SourceMode.CENTRAL_POSTGIS,
+    allow_deduplicate: bool = False,
+    enforce_state_bounds: bool = True,
+    force_fail_before_swap: bool = False,
+    force_fail_after_detach: bool = False,
+    run_id: uuid.UUID | None = None,
+) -> PartitionSwapResult:
+    """Validate an in-memory batch of normalized rows and atomically swap the partition."""
+    started_wall = time.monotonic()
+    effective_run_id = run_id or uuid.uuid4()
+    layer_str = str(layer)
+    staging_name = f"{layer_str}_{land_code}_{effective_run_id.hex[:8]}"
+    partition_name = f"{layer_str}_{land_code}"
+
+    record_run_start(
+        conn,
+        run_id=effective_run_id,
+        land_code=land_code,
+        layer=layer,
+        etag_or_hash=etag_or_hash,
+    )
+    prev_count = _previous_feature_count(conn, land_code, layer)
+
+    try:
+        ref_boundary = load_reference_boundary(conn, land_code) if enforce_state_bounds else None
+        validated, _report = run_quality_gates(
+            rows,
+            layer=layer,
+            land_code=land_code,
+            state_cfg=state_cfg,
+            previous_feature_count=prev_count,
+            min_retention_ratio=layer_cfg.min_retention_ratio,
+            allow_deduplicate=allow_deduplicate,
+            enforce_state_bounds=enforce_state_bounds,
+            reference_boundary=ref_boundary,
+        )
+        _create_staging_table(conn, staging_name=staging_name, layer_str=layer_str)
+        max_stand_date = _copy_rows_into_staging(
+            conn, staging_name=staging_name, layer=layer, rows=validated
+        )
+    except Exception as exc:
+        _handle_swap_failure(
             conn,
+            exc=exc,
             run_id=effective_run_id,
+            started_wall=started_wall,
             land_code=land_code,
             layer=layer,
+            staging_name=staging_name,
+            partition_name=partition_name,
             state_cfg=state_cfg,
             layer_cfg=layer_cfg,
             license_url=license_url,
             source_mode=source_mode,
             prev_count=prev_count,
             rows_invalid_fixed=rows_invalid_fixed,
-            duration_s=duration_s,
-            error_detail=err_msg,
         )
         raise
 
-
-def _acquire_swap_lock(conn: psycopg.Connection[Any], layer_str: str) -> None:
-    with conn.cursor() as cur:
-        cur.execute("SELECT pg_advisory_lock(hashtext(%s))", (f"alkis_swap_{layer_str}",))
-    conn.commit()
-
-
-def _release_swap_lock(conn: psycopg.Connection[Any], layer_str: str) -> None:
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_unlock(hashtext(%s))", (f"alkis_swap_{layer_str}",))
-        conn.commit()
-    except psycopg.Error:
-        conn.rollback()
+    return finalize_and_swap_staging(
+        conn,
+        run_id=effective_run_id,
+        started_wall=started_wall,
+        land_code=land_code,
+        layer=layer,
+        staging_name=staging_name,
+        rows_staged=len(validated),
+        rows_invalid_fixed=rows_invalid_fixed,
+        max_stand_date=max_stand_date,
+        prev_count=prev_count,
+        state_cfg=state_cfg,
+        layer_cfg=layer_cfg,
+        license_url=license_url,
+        source_mode=source_mode,
+        force_fail_before_swap=force_fail_before_swap,
+        force_fail_after_detach=force_fail_after_detach,
+    )
 
 
 def ingest_stream_into_partition(
@@ -796,6 +922,8 @@ def ingest_stream_into_partition(
     batch_size: int = 10_000,
     run_id: uuid.UUID | None = None,
     cached_paths: Sequence[Path] | None = None,
+    force_fail_before_swap: bool = False,
+    force_fail_after_detach: bool = False,
 ) -> PartitionSwapResult:
     """Stream raw features in bounded batches directly into staging.* and atomically swap.
 
@@ -803,13 +931,10 @@ def ingest_stream_into_partition(
     """
     started_wall = time.monotonic()
     effective_run_id = run_id or uuid.uuid4()
-    run_short = effective_run_id.hex[:8]
     layer_str = str(layer)
-    staging_name = f"{layer_str}_{land_code}_{run_short}"
+    staging_name = f"{layer_str}_{land_code}_{effective_run_id.hex[:8]}"
     partition_name = f"{layer_str}_{land_code}"
-    old_name = f"{layer_str}_{land_code}_old_{run_short}"
 
-    sweep_orphan_old_tables(conn)
     record_run_start(
         conn,
         run_id=effective_run_id,
@@ -817,33 +942,17 @@ def ingest_stream_into_partition(
         layer=layer,
         etag_or_hash=etag_or_hash,
     )
-
     prev_count = _previous_feature_count(conn, land_code, layer)
     ref_boundary = load_reference_boundary(conn, land_code) if enforce_state_bounds else None
     prepared_boundary = prepare_buffered_boundary(ref_boundary)
-    cols = LAYER_COLUMN_ORDER[layer]
-    col_idents = sql.SQL(", ").join(sql.Identifier(c) for c in cols)
-    copy_sql = sql.SQL("COPY staging.{} ({}) FROM STDIN").format(
-        sql.Identifier(staging_name), col_idents
-    )
 
     total_staged = 0
     total_repaired = 0
     max_stand_date: date | None = None
-    lock_held = False
 
     try:
-        # 1. Create staging table upfront
-        with conn.cursor() as cur:
-            cur.execute(
-                sql.SQL(
-                    "CREATE TABLE staging.{} "
-                    "(LIKE public.{} INCLUDING DEFAULTS INCLUDING CONSTRAINTS)"
-                ).format(sql.Identifier(staging_name), sql.Identifier(layer_str))
-            )
-        conn.commit()
+        _create_staging_table(conn, staging_name=staging_name, layer_str=layer_str)
 
-        # 2. Stream raw features in bounded chunks: normalize -> COPY -> free chunk
         chunk: list[RawFeature] = []
 
         def _flush_chunk(items: list[RawFeature]) -> None:
@@ -862,17 +971,11 @@ def ingest_stream_into_partition(
             total_repaired += norm.rows_invalid_fixed
             if not norm.rows:
                 return
-            with conn.cursor() as cur:
-                cur.execute("SET LOCAL synchronous_commit = off")
-                with cur.copy(copy_sql) as copy:
-                    for row in norm.rows:
-                        sdate = row.get("source_updated_at")
-                        if isinstance(sdate, date) and (
-                            max_stand_date is None or sdate > max_stand_date
-                        ):
-                            max_stand_date = sdate
-                        copy.write_row(tuple(_serialize_cell(row.get(c)) for c in cols))
-            conn.commit()
+            chunk_max = _copy_rows_into_staging(
+                conn, staging_name=staging_name, layer=layer, rows=norm.rows
+            )
+            if chunk_max is not None and (max_stand_date is None or chunk_max > max_stand_date):
+                max_stand_date = chunk_max
             total_staged += len(norm.rows)
 
         for feat in raw_features:
@@ -884,11 +987,7 @@ def ingest_stream_into_partition(
             _flush_chunk(chunk)
             chunk.clear()
 
-        if total_staged == 0:
-            raise QualityGateError(f"Zero valid rows staged for {land_code}/{layer}")
-
-        # 3. Optional SQL deduplication (disabled by default; preserves D10 strictness)
-        if allow_deduplicate:
+        if allow_deduplicate and total_staged > 0:
             pk_idents = sql.SQL(", ").join(sql.Identifier(c) for c in LAYER_PK_COLUMNS[layer])
             with conn.cursor() as cur:
                 cur.execute(
@@ -899,186 +998,48 @@ def ingest_stream_into_partition(
                         ") b WHERE a.ctid = b.ctid AND b.rn > 1"
                     ).format(tbl=sql.Identifier(staging_name), pk=pk_idents)
                 )
-                cur.execute(
-                    sql.SQL("SELECT count(*) FROM staging.{}").format(sql.Identifier(staging_name))
-                )
-                cnt_row = cur.fetchone()
-                total_staged = int(cnt_row[0]) if cnt_row else 0
+                if cur.rowcount is not None and cur.rowcount > 0:
+                    total_staged -= cur.rowcount
             conn.commit()
-
-        # 4. Non-regression count gate
-        if prev_count > 0:
-            ratio = total_staged / prev_count
-            if ratio < layer_cfg.min_retention_ratio:
-                raise QualityGateError(
-                    f"Non-regression count gate failed for {land_code}/{layer}: "
-                    f"staged={total_staged} vs previous={prev_count} "
-                    f"(ratio={ratio:.3f} < {layer_cfg.min_retention_ratio:.2f})"
-                )
-
-        # 5. Build PK (enforces uniqueness) + GiST/B-tree indexes BEFORE swap
-        try:
-            with conn.cursor() as cur:
-                _build_staging_indexes(
-                    cur, layer=layer, staging_name=staging_name, land_code=land_code
-                )
-            conn.commit()
-        except psycopg.errors.UniqueViolation as uexc:
-            conn.rollback()
-            raise QualityGateError(
-                f"Duplicate canonical PK keys in staged {land_code}/{layer}: {uexc}"
-            ) from uexc
-
-        # 6. Serialize only the short DETACH + ATTACH window across parallel state workers
-        _acquire_swap_lock(conn, layer_str)
-        lock_held = True
-        try:
-            detach_live_partition_safely(conn, layer_str=layer_str, partition_name=partition_name)
-
-            now = datetime.now(UTC)
-            duration_s = time.monotonic() - started_wall
-            with conn.transaction(), conn.cursor() as cur:
-                if _table_exists(conn, "public", partition_name):
-                    cur.execute(
-                        sql.SQL("ALTER TABLE public.{} RENAME TO {}").format(
-                            sql.Identifier(partition_name), sql.Identifier(old_name)
-                        )
-                    )
-                cur.execute(
-                    sql.SQL("ALTER TABLE staging.{} SET SCHEMA public").format(
-                        sql.Identifier(staging_name)
-                    )
-                )
-                cur.execute(
-                    sql.SQL("ALTER TABLE public.{} RENAME TO {}").format(
-                        sql.Identifier(staging_name), sql.Identifier(partition_name)
-                    )
-                )
-                cur.execute(
-                    sql.SQL(
-                        "ALTER TABLE public.{} ATTACH PARTITION public.{} FOR VALUES IN ({})"
-                    ).format(
-                        sql.Identifier(layer_str),
-                        sql.Identifier(partition_name),
-                        sql.Literal(land_code),
-                    )
-                )
-                cur.execute(
-                    """
-                    INSERT INTO meta.state_layer_status (
-                        land_code, layer_name, capability_class, source_mode,
-                        source_stand_date, last_success_at, last_attempt_at,
-                        last_status, last_error, feature_count, source_url,
-                        license_id, license_url, attribution_text
-                    ) VALUES (
-                        %s, %s, %s::meta.capability_class, %s,
-                        %s, %s, %s,
-                        'ok', NULL, %s, %s,
-                        %s, %s, %s
-                    )
-                    ON CONFLICT (land_code, layer_name) DO UPDATE SET
-                        capability_class = EXCLUDED.capability_class,
-                        source_mode = EXCLUDED.source_mode,
-                        source_stand_date = EXCLUDED.source_stand_date,
-                        last_success_at = EXCLUDED.last_success_at,
-                        last_attempt_at = EXCLUDED.last_attempt_at,
-                        last_status = 'ok',
-                        last_error = NULL,
-                        feature_count = EXCLUDED.feature_count,
-                        source_url = EXCLUDED.source_url,
-                        license_id = EXCLUDED.license_id,
-                        license_url = EXCLUDED.license_url,
-                        attribution_text = EXCLUDED.attribution_text
-                    """,
-                    (
-                        land_code,
-                        layer_str,
-                        str(layer_cfg.capability),
-                        str(source_mode),
-                        max_stand_date,
-                        now,
-                        now,
-                        total_staged,
-                        layer_cfg.url,
-                        state_cfg.license_id,
-                        license_url,
-                        state_cfg.rendered_attribution(),
-                    ),
-                )
-                cur.execute(
-                    """
-                    UPDATE meta.ingestion_runs
-                    SET finished_at = %s,
-                        status = 'ok',
-                        rows_staged = %s,
-                        rows_invalid_fixed = %s,
-                        duration_s = %s
-                    WHERE run_id = %s
-                    """,
-                    (now, total_staged, total_repaired, duration_s, effective_run_id),
-                )
-        finally:
-            _release_swap_lock(conn, layer_str)
-            lock_held = False
-
-        with conn.cursor() as cur:
-            cur.execute(sql.SQL("DROP TABLE IF EXISTS public.{}").format(sql.Identifier(old_name)))
-        conn.commit()
-
-        return PartitionSwapResult(
-            run_id=effective_run_id,
-            land_code=land_code,
-            layer=layer,
-            status="ok",
-            rows_staged=total_staged,
-            rows_invalid_fixed=total_repaired,
-            duration_s=duration_s,
-        )
-
     except Exception as exc:
-        if isinstance(exc, PIIViolationError) and cached_paths:
-            for cached_file in cached_paths:
-                cached_file.unlink(missing_ok=True)
-        conn.rollback()
-        if lock_held:
-            _release_swap_lock(conn, layer_str)
-        duration_s = time.monotonic() - started_wall
-        err_msg = (
-            f"PIIViolationError: Zero-PII gate blocked upstream payload ({land_code}/{layer})"
-            if isinstance(exc, PIIViolationError)
-            else f"{type(exc).__name__}: {exc}"
-        )
-
-        with conn.cursor() as cur:
-            cur.execute(
-                sql.SQL("DROP TABLE IF EXISTS staging.{}").format(sql.Identifier(staging_name))
-            )
-        conn.commit()
-
-        recovery_diag = ensure_live_partition_reattached(
+        _handle_swap_failure(
             conn,
-            layer_str=layer_str,
-            partition_name=partition_name,
-            land_code=land_code,
-        )
-        if recovery_diag:
-            err_msg = f"{err_msg}; {recovery_diag}"
-
-        record_run_failure(
-            conn,
+            exc=exc,
             run_id=effective_run_id,
+            started_wall=started_wall,
             land_code=land_code,
             layer=layer,
+            staging_name=staging_name,
+            partition_name=partition_name,
             state_cfg=state_cfg,
             layer_cfg=layer_cfg,
             license_url=license_url,
             source_mode=source_mode,
             prev_count=prev_count,
             rows_invalid_fixed=total_repaired,
-            duration_s=duration_s,
-            error_detail=err_msg,
+            cached_paths=cached_paths,
         )
         raise
+
+    return finalize_and_swap_staging(
+        conn,
+        run_id=effective_run_id,
+        started_wall=started_wall,
+        land_code=land_code,
+        layer=layer,
+        staging_name=staging_name,
+        rows_staged=total_staged,
+        rows_invalid_fixed=total_repaired,
+        max_stand_date=max_stand_date,
+        prev_count=prev_count,
+        state_cfg=state_cfg,
+        layer_cfg=layer_cfg,
+        license_url=license_url,
+        source_mode=source_mode,
+        force_fail_before_swap=force_fail_before_swap,
+        force_fail_after_detach=force_fail_after_detach,
+        cached_paths=cached_paths,
+    )
 
 
 def purge_partition(conn: psycopg.Connection[Any], *, land_code: str, layer: LayerName) -> None:
@@ -1108,14 +1069,7 @@ def seed_metadata_from_registry(
     with conn.cursor() as cur:
         for land_code, state_cfg in states.items():
             for layer, layer_cfg in state_cfg.layers.items():
-                if layer_cfg.capability == CapabilityClass.OPEN_RASTER_NO_NUMBERS:
-                    mode = SourceMode.RASTER_PROXY
-                elif layer_cfg.capability == CapabilityClass.OPEN_VECTOR_DERIVED:
-                    mode = SourceMode.DERIVED_SQL
-                elif layer_cfg.capability == CapabilityClass.UNAVAILABLE:
-                    mode = SourceMode.UNAVAILABLE
-                else:
-                    mode = SourceMode.CENTRAL_POSTGIS
+                mode = default_source_mode(layer_cfg.capability)
                 cur.execute(
                     """
                     INSERT INTO meta.state_layer_status (

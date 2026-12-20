@@ -14,18 +14,15 @@ from psycopg import sql
 from alkis_de_srv.adapters import SqlDerivedAdapter, create_adapter
 from alkis_de_srv.adapters.base import is_ogc_capabilities_ok
 from alkis_de_srv.config import AppSettings, SourcesRegistry
-from alkis_de_srv.ingest.gates import QualityGateError
 from alkis_de_srv.ingest.swap import (
     PartitionSwapResult,
-    _build_staging_indexes,
+    _create_staging_table,
+    _handle_swap_failure,
     _previous_feature_count,
-    _table_exists,
-    detach_live_partition_safely,
-    ensure_live_partition_reattached,
+    finalize_and_swap_staging,
     ingest_stream_into_partition,
     record_run_failure,
     record_run_start,
-    sweep_orphan_old_tables,
 )
 from alkis_de_srv.models import AdapterKind, CapabilityClass, LayerName, SourceMode
 from alkis_de_srv.normalize import PIIViolationError
@@ -38,7 +35,7 @@ def run_sql_derived_layer(
     layer: LayerName,
     registry: SourcesRegistry,
 ) -> PartitionSwapResult:
-    """Execute SQL-derived layer build with audit trail, empty/retention gates, and recovery."""
+    """Execute SQL-derived layer build via the unified advisory-locked swap pipeline."""
     state_cfg = registry.states[land_code]
     layer_cfg = state_cfg.layers[layer]
     if layer != LayerName.KATASTERBEZIRKE:
@@ -46,166 +43,71 @@ def run_sql_derived_layer(
 
     started = time.monotonic()
     run_id = uuid.uuid4()
-    run_short = run_id.hex[:8]
     layer_str = str(layer)
-    staging_name = f"{layer_str}_{land_code}_{run_short}"
+    staging_name = f"{layer_str}_{land_code}_{run_id.hex[:8]}"
     partition_name = f"{layer_str}_{land_code}"
-    old_name = f"{layer_str}_{land_code}_old_{run_short}"
     license_url = registry.license_url_for(state_cfg.license_id)
 
-    sweep_orphan_old_tables(conn)
     record_run_start(conn, run_id=run_id, land_code=land_code, layer=layer)
     prev_count = _previous_feature_count(conn, land_code, layer)
 
     try:
+        _create_staging_table(conn, staging_name=staging_name, layer_str=layer_str)
+        union_sql = SqlDerivedAdapter.build_katasterbezirke_union_sql(
+            land_code=land_code, staging_name=staging_name
+        )
         with conn.cursor() as cur:
-            cur.execute(
-                sql.SQL(
-                    "CREATE TABLE staging.{} "
-                    "(LIKE public.{} INCLUDING DEFAULTS INCLUDING CONSTRAINTS)"
-                ).format(sql.Identifier(staging_name), sql.Identifier(layer_str))
-            )
-            union_sql = SqlDerivedAdapter.build_katasterbezirke_union_sql(
-                land_code=land_code, staging_name=staging_name
-            )
             cur.execute(union_sql)
-            cur.execute(
-                sql.SQL("SELECT count(*) FROM staging.{}").format(sql.Identifier(staging_name))
-            )
-            row = cur.fetchone()
-            staged_count = int(row[0]) if row else 0
+            staged_count = int(cur.rowcount or 0)
             if staged_count == 0:
-                raise QualityGateError(
-                    f"SQL derivation for {land_code}/{layer} produced 0 rows (source empty)"
-                )
-            if prev_count > 0 and (staged_count / prev_count) < layer_cfg.min_retention_ratio:
-                raise QualityGateError(
-                    f"SQL derivation non-regression gate failed for {land_code}/{layer}: "
-                    f"staged={staged_count} vs previous={prev_count}"
-                )
-            _build_staging_indexes(cur, layer=layer, staging_name=staging_name, land_code=land_code)
-        conn.commit()
-
-        detach_live_partition_safely(conn, layer_str=layer_str, partition_name=partition_name)
-
-        now = datetime.now(UTC)
-        duration_s = time.monotonic() - started
-        with conn.transaction(), conn.cursor() as cur:
-            if _table_exists(conn, "public", partition_name):
                 cur.execute(
-                    sql.SQL("ALTER TABLE public.{} RENAME TO {}").format(
-                        sql.Identifier(partition_name), sql.Identifier(old_name)
-                    )
+                    sql.SQL("SELECT count(*) FROM staging.{}").format(sql.Identifier(staging_name))
                 )
+                row = cur.fetchone()
+                staged_count = int(row[0]) if row else 0
             cur.execute(
-                sql.SQL("ALTER TABLE staging.{} SET SCHEMA public").format(
+                sql.SQL("SELECT MAX(source_updated_at) FROM staging.{}").format(
                     sql.Identifier(staging_name)
                 )
             )
-            cur.execute(
-                sql.SQL("ALTER TABLE public.{} RENAME TO {}").format(
-                    sql.Identifier(staging_name), sql.Identifier(partition_name)
-                )
-            )
-            cur.execute(
-                sql.SQL(
-                    "ALTER TABLE public.{} ATTACH PARTITION public.{} FOR VALUES IN ({})"
-                ).format(
-                    sql.Identifier(layer_str),
-                    sql.Identifier(partition_name),
-                    sql.Literal(land_code),
-                )
-            )
-            cur.execute(
-                """
-                INSERT INTO meta.state_layer_status (
-                    land_code, layer_name, capability_class, source_mode,
-                    last_success_at, last_attempt_at, last_status, last_error,
-                    feature_count, license_id, license_url, attribution_text
-                ) VALUES (
-                    %s, %s, %s::meta.capability_class, 'derived_sql',
-                    %s, %s, 'ok', NULL, %s, %s, %s, %s
-                )
-                ON CONFLICT (land_code, layer_name) DO UPDATE SET
-                    capability_class = EXCLUDED.capability_class,
-                    source_mode = 'derived_sql',
-                    last_success_at = EXCLUDED.last_success_at,
-                    last_attempt_at = EXCLUDED.last_attempt_at,
-                    last_status = 'ok',
-                    last_error = NULL,
-                    feature_count = EXCLUDED.feature_count
-                """,
-                (
-                    land_code,
-                    layer_str,
-                    str(layer_cfg.capability),
-                    now,
-                    now,
-                    staged_count,
-                    state_cfg.license_id,
-                    license_url,
-                    state_cfg.rendered_attribution(),
-                ),
-            )
-            cur.execute(
-                """
-                UPDATE meta.ingestion_runs
-                SET finished_at = %s,
-                    status = 'ok',
-                    rows_staged = %s,
-                    rows_invalid_fixed = 0,
-                    duration_s = %s
-                WHERE run_id = %s
-                """,
-                (now, staged_count, duration_s, run_id),
-            )
-
-        with conn.cursor() as cur:
-            cur.execute(sql.SQL("DROP TABLE IF EXISTS public.{}").format(sql.Identifier(old_name)))
+            date_row = cur.fetchone()
+            max_stand_date = date_row[0] if date_row else None
         conn.commit()
-
-        return PartitionSwapResult(
-            run_id=run_id,
-            land_code=land_code,
-            layer=layer,
-            status="ok",
-            rows_staged=staged_count,
-            rows_invalid_fixed=0,
-            duration_s=duration_s,
-        )
-
     except Exception as exc:
-        conn.rollback()
-        duration_s = time.monotonic() - started
-        err_msg = f"{type(exc).__name__}: {exc}"
-        with conn.cursor() as cur:
-            cur.execute(
-                sql.SQL("DROP TABLE IF EXISTS staging.{}").format(sql.Identifier(staging_name))
-            )
-        conn.commit()
-        recovery_diag = ensure_live_partition_reattached(
+        _handle_swap_failure(
             conn,
-            layer_str=layer_str,
-            partition_name=partition_name,
-            land_code=land_code,
-        )
-        if recovery_diag:
-            err_msg = f"{err_msg}; {recovery_diag}"
-        record_run_failure(
-            conn,
+            exc=exc,
             run_id=run_id,
+            started_wall=started,
             land_code=land_code,
             layer=layer,
+            staging_name=staging_name,
+            partition_name=partition_name,
             state_cfg=state_cfg,
             layer_cfg=layer_cfg,
             license_url=license_url,
             source_mode=SourceMode.DERIVED_SQL,
             prev_count=prev_count,
             rows_invalid_fixed=0,
-            duration_s=duration_s,
-            error_detail=err_msg,
         )
         raise
+
+    return finalize_and_swap_staging(
+        conn,
+        run_id=run_id,
+        started_wall=started,
+        land_code=land_code,
+        layer=layer,
+        staging_name=staging_name,
+        rows_staged=staged_count,
+        rows_invalid_fixed=0,
+        max_stand_date=max_stand_date,
+        prev_count=prev_count,
+        state_cfg=state_cfg,
+        layer_cfg=layer_cfg,
+        license_url=license_url,
+        source_mode=SourceMode.DERIVED_SQL,
+    )
 
 
 def _last_successful_etag(

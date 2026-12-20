@@ -18,7 +18,7 @@ from shapely import from_wkb, to_wkb
 from shapely.geometry import MultiPolygon
 from shapely.ops import unary_union
 
-from alkis_de_srv.adapters.base import build_http_client
+from alkis_de_srv.adapters.base import build_http_client, download_to_cache
 from alkis_de_srv.config import SourcesRegistry
 from alkis_de_srv.models import ALL_STATE_CODES
 from alkis_de_srv.normalize.crs import normalize_geometry
@@ -49,49 +49,18 @@ def download_vg250_zip(
     transport: httpx.BaseTransport | None = None,
 ) -> Path:
     """Download BKG VG250 ZIP into cache_dir using ETag/Last-Modified conditional revalidation."""
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    target = cache_dir / "vg250_01-01.utm32s.gpkg.ebenen.zip"
-    meta_path = target.with_suffix(".meta.json")
-    req_headers: dict[str, str] = {}
-    if target.exists() and meta_path.exists():
-        import json
-
-        try:
-            cached = json.loads(meta_path.read_text(encoding="utf-8"))
-        except OSError, ValueError:
-            cached = {}
-        if cached.get("etag"):
-            req_headers["If-None-Match"] = cached["etag"]
-        if cached.get("last_modified"):
-            req_headers["If-Modified-Since"] = cached["last_modified"]
-
-    with (
-        build_http_client(
-            timeout_s=timeout_s, user_agent=user_agent, transport=transport
-        ) as client,
-        client.stream("GET", url, headers=req_headers) as resp,
-    ):
-        if resp.status_code == 304 and target.exists():
-            return target
-        resp.raise_for_status()
-        tmp = target.with_suffix(".tmp")
-        with tmp.open("wb") as fh:
-            for chunk in resp.iter_bytes(chunk_size=1024 * 256):
-                fh.write(chunk)
-        tmp.replace(target)
-        import json
-
-        meta_path.write_text(
-            json.dumps(
-                {
-                    "url": url,
-                    "etag": resp.headers.get("etag", ""),
-                    "last_modified": resp.headers.get("last-modified", ""),
-                }
-            ),
-            encoding="utf-8",
+    with build_http_client(
+        timeout_s=timeout_s, user_agent=user_agent, transport=transport
+    ) as client:
+        data_path, _meta_path, _token = download_to_cache(
+            client,
+            url,
+            cache_dir=cache_dir,
+            filename="vg250_01-01.utm32s.gpkg.ebenen.zip",
         )
-    return target
+    if data_path is None:
+        raise RuntimeError(f"Unexpected HTTP 304 without cached VG250 archive for {url}")
+    return data_path
 
 
 def extract_state_polygons_from_vg250(

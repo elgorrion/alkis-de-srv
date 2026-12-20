@@ -91,9 +91,19 @@ def create_adapter(
             transport=transport,
         )
     if kind == AdapterKind.QUADTREE_WFS:
-        return QuadtreeWfsAdapter(timeout_s=timeout_s, user_agent=user_agent, transport=transport)
+        return QuadtreeWfsAdapter(
+            max_features=max_features,
+            timeout_s=timeout_s,
+            user_agent=user_agent,
+            transport=transport,
+        )
     if kind == AdapterKind.LOCAL_OGR:
-        return LocalOgrAdapter(timeout_s=timeout_s, user_agent=user_agent, transport=transport)
+        return LocalOgrAdapter(
+            max_features=max_features,
+            timeout_s=timeout_s,
+            user_agent=user_agent,
+            transport=transport,
+        )
     if kind == AdapterKind.LIVE_WFS_PROXY:
         return LiveWfsProxyAdapter(
             max_bbox_km2=max_bbox_km2,

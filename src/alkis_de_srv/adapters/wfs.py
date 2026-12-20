@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import re
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Any
 
 import httpx
-from pyproj import Transformer
 from shapely.geometry import MultiPolygon, Polygon, shape
 
 from alkis_de_srv.adapters.base import (
@@ -25,7 +26,10 @@ from alkis_de_srv.adapters.base import (
 )
 from alkis_de_srv.config import LayerSourceConfig, StateSourceConfig
 from alkis_de_srv.models import LayerName, RawFeature
-from alkis_de_srv.normalize.pii import PIIViolationError
+from alkis_de_srv.normalize.crs import _get_transformer
+from alkis_de_srv.normalize.pii import PIIViolationError, assert_no_pii_columns
+
+_EPSG_CODE_RE = re.compile(r"EPSG(?::+|/0/)(\d+)", re.IGNORECASE)
 
 
 def _parse_optional_int(val: Any) -> int | None:
@@ -99,13 +103,18 @@ def _parse_gml_geometry(elem: ET.Element) -> Polygon | MultiPolygon | None:
 def _extract_srs_from_gml(elem: ET.Element, default_crs: str) -> str:
     for node in elem.iter():
         srs = node.attrib.get("srsName")
-        if srs:
-            if "25833" in srs:
-                return "EPSG:25833"
-            if "25832" in srs:
-                return "EPSG:25832"
-            if "4326" in srs or "CRS84" in srs:
-                return "EPSG:4326"
+        if not srs:
+            continue
+        m = _EPSG_CODE_RE.search(srs)
+        if m:
+            return f"EPSG:{m.group(1)}"
+        upper = srs.upper()
+        if "UTM33" in upper or "25833" in upper:
+            return "EPSG:25833"
+        if "UTM32" in upper or "25832" in upper:
+            return "EPSG:25832"
+        if "CRS84" in upper or "4326" in upper:
+            return "EPSG:4326"
     return default_crs
 
 
@@ -164,6 +173,9 @@ def parse_wfs_response(
         if _strip_ns(member.tag).lower() not in ("member", "featuremember"):
             continue
         for feat_el in member:
+            # Fail-closed Zero-PII check across EVERY element tag in the feature subtree
+            # before flattening nested AAA/NAS elements or skipping external references.
+            assert_no_pii_columns(_strip_ns(node.tag) for node in feat_el.iter())
             gml_id = None
             for k, v in feat_el.attrib.items():
                 if _strip_ns(k) == "id":
@@ -185,9 +197,9 @@ def parse_wfs_response(
                     geom = _parse_gml_geometry(child)
                     crs = _extract_srs_from_gml(child, default_crs)
                 elif len(child) > 0:
-                    # Check if nested geometry element
-                    nested_geom = _parse_gml_geometry(child)
-                    if nested_geom is not None and geom is None:
+                    # Only search for nested geometry when no geometry has been found yet
+                    nested_geom = _parse_gml_geometry(child) if geom is None else None
+                    if nested_geom is not None:
                         geom = nested_geom
                         crs = _extract_srs_from_gml(child, default_crs)
                     elif child.text and child.text.strip():
@@ -220,18 +232,30 @@ def parse_wfs_response(
 
 def _feature_dedup_key(feat: RawFeature) -> str:
     props_lower = {k.lower(): v for k, v in feat.properties.items()}
-    for key in ("oid", "gml_id", "uuid", "objid", "objectid", "idflurst", "flstkennz"):
+    for key in (
+        "oid",
+        "oi",
+        "gml_id",
+        "uuid",
+        "objid",
+        "objectid",
+        "fid",
+        "id",
+        "idflurst",
+        "flstkennz",
+    ):
         val = props_lower.get(key)
         if val:
             return f"{feat.feature_type}:{key}:{val}"
     if feat.source_oid_hint:
         return f"{feat.feature_type}:hint:{feat.source_oid_hint}"
-    return f"{feat.feature_type}:geom:{feat.geometry.wkb_hex[:32]}"
+    geom_hash = hashlib.blake2b(feat.geometry.wkb, digest_size=16).hexdigest()
+    return f"{feat.feature_type}:geom:{geom_hash}"
 
 
-@lru_cache(maxsize=8)
-def _bbox_transformer(target_crs: str) -> Transformer:
-    return Transformer.from_crs("EPSG:25832", target_crs, always_xy=True)
+def _feature_dedup_digest(feat: RawFeature) -> bytes:
+    """Compact 16-byte dedup token (~4x smaller in RAM than storing full key strings)."""
+    return hashlib.blake2b(_feature_dedup_key(feat).encode("utf-8"), digest_size=16).digest()
 
 
 def _bbox_in_crs(
@@ -239,7 +263,7 @@ def _bbox_in_crs(
 ) -> tuple[float, float, float, float]:
     if target_crs.upper() == "EPSG:25832":
         return bbox_25832
-    return _bbox_transformer(target_crs).transform_bounds(*bbox_25832, densify_pts=8)
+    return _get_transformer("EPSG:25832", target_crs).transform_bounds(*bbox_25832, densify_pts=8)
 
 
 def _probe_wfs_capabilities(
@@ -395,6 +419,8 @@ class QuadtreeWfsAdapter(SourceAdapter):
         default_count_cap: int = 10_000,
         split_ratio: float = 0.90,
         max_depth: int = 10,
+        max_features: int | None = None,
+        max_http_workers: int = 4,
         timeout_s: float = 60.0,
         user_agent: str = "alkis-de-srv/0.1.0",
         transport: httpx.BaseTransport | None = None,
@@ -403,6 +429,8 @@ class QuadtreeWfsAdapter(SourceAdapter):
         self.default_count_cap = default_count_cap
         self.split_ratio = split_ratio
         self.max_depth = max_depth
+        self.max_features = max_features
+        self.max_http_workers = max(1, max_http_workers)
 
     @staticmethod
     def split_bbox(
@@ -435,7 +463,8 @@ class QuadtreeWfsAdapter(SourceAdapter):
 
         count_cap = layer_cfg.count_default or self.default_count_cap
         auth = resolve_basic_auth(layer_cfg.env_basic_auth) if layer_cfg.env_basic_auth else None
-        seen_keys: set[str] = set()
+        seen_keys: set[bytes] = set()
+        yielded = 0
 
         with build_http_client(
             timeout_s=self.timeout_s,
@@ -444,62 +473,83 @@ class QuadtreeWfsAdapter(SourceAdapter):
             transport=self.transport,
         ) as client:
             native_bbox = _bbox_in_crs(state_cfg.bbox_25832, state_cfg.native_crs)
+            http_workers = 1 if self.transport is not None else self.max_http_workers
+            assert layer_cfg.url is not None
+            url = layer_cfg.url
+
+            def _fetch_tile(
+                ftype: str, bbox: tuple[float, float, float, float], depth: int
+            ) -> tuple[tuple[float, float, float, float], int, bool, WfsPage | None]:
+                minx, miny, maxx, maxy = bbox
+                params: dict[str, str | int] = {
+                    "SERVICE": "WFS",
+                    "VERSION": "2.0.0",
+                    "REQUEST": "GetFeature",
+                    "TYPENAMES": ftype,
+                    "BBOX": f"{minx},{miny},{maxx},{maxy},{state_cfg.native_crs}",
+                    "SRSNAME": state_cfg.native_crs,
+                }
+                if layer_cfg.count_default:
+                    params["COUNT"] = layer_cfg.count_default
+                try:
+                    resp = client.get(url, params=params)
+                    if resp.status_code >= 500:
+                        return bbox, depth, True, None
+                    resp.raise_for_status()
+                    page = parse_wfs_response(
+                        resp.content,
+                        default_crs=state_cfg.native_crs,
+                        feature_type=ftype,
+                        content_type=resp.headers.get("content-type", ""),
+                    )
+                    threshold = max(2, math.ceil(count_cap * self.split_ratio))
+                    hit_cap = page.number_returned >= threshold
+                    truncated = (
+                        page.number_matched is not None
+                        and page.number_matched > page.number_returned
+                    )
+                    return bbox, depth, (hit_cap or truncated), page
+                except httpx.TimeoutException, httpx.TransportError:
+                    return bbox, depth, True, None
+
             for ftype in feature_types:
                 stack: list[tuple[tuple[float, float, float, float], int]] = [(native_bbox, 0)]
-                while stack:
-                    bbox, depth = stack.pop()
-                    minx, miny, maxx, maxy = bbox
-                    params: dict[str, str | int] = {
-                        "SERVICE": "WFS",
-                        "VERSION": "2.0.0",
-                        "REQUEST": "GetFeature",
-                        "TYPENAMES": ftype,
-                        "BBOX": f"{minx},{miny},{maxx},{maxy},{state_cfg.native_crs}",
-                        "SRSNAME": state_cfg.native_crs,
-                    }
-                    if layer_cfg.count_default:
-                        params["COUNT"] = layer_cfg.count_default
-
-                    need_split = False
-                    page: WfsPage | None = None
-                    try:
-                        resp = client.get(layer_cfg.url, params=params)
-                        if resp.status_code >= 500:
-                            need_split = True
+                with ThreadPoolExecutor(max_workers=http_workers) as pool:
+                    while stack:
+                        batch_n = 1 if http_workers == 1 else min(http_workers, len(stack))
+                        wave = [stack.pop() for _ in range(batch_n)]
+                        if len(wave) == 1:
+                            results = [_fetch_tile(ftype, wave[0][0], wave[0][1])]
                         else:
-                            resp.raise_for_status()
-                            page = parse_wfs_response(
-                                resp.content,
-                                default_crs=state_cfg.native_crs,
-                                feature_type=ftype,
-                                content_type=resp.headers.get("content-type", ""),
+                            results = list(
+                                pool.map(
+                                    lambda item, ft=ftype: _fetch_tile(ft, item[0], item[1]), wave
+                                )
                             )
-                            threshold = max(2, math.ceil(count_cap * self.split_ratio))
-                            hit_cap = page.number_returned >= threshold
-                            truncated = (
-                                page.number_matched is not None
-                                and page.number_matched > page.number_returned
-                            )
-                            need_split = hit_cap or truncated
-                    except httpx.TimeoutException, httpx.TransportError:
-                        need_split = True
 
-                    if need_split:
-                        if depth >= self.max_depth:
-                            raise AdapterError(
-                                f"QuadtreeWfsAdapter reached max_depth={self.max_depth} "
-                                f"for {land_code}/{layer} at bbox={bbox}"
-                            )
-                        for child_bbox in reversed(self.split_bbox(bbox)):
-                            stack.append((child_bbox, depth + 1))
-                        continue
+                        for bbox, depth, need_split, page in results:
+                            if need_split:
+                                if depth >= self.max_depth:
+                                    raise AdapterError(
+                                        f"QuadtreeWfsAdapter reached max_depth={self.max_depth} "
+                                        f"for {land_code}/{layer} at bbox={bbox}"
+                                    )
+                                for child_bbox in reversed(self.split_bbox(bbox)):
+                                    stack.append((child_bbox, depth + 1))
+                                continue
 
-                    if page is not None:
-                        for feat in page.features:
-                            key = _feature_dedup_key(feat)
-                            if key not in seen_keys:
-                                seen_keys.add(key)
-                                yield feat
+                            if page is not None:
+                                for feat in page.features:
+                                    digest = _feature_dedup_digest(feat)
+                                    if digest not in seen_keys:
+                                        seen_keys.add(digest)
+                                        yield feat
+                                        yielded += 1
+                                        if (
+                                            self.max_features is not None
+                                            and yielded >= self.max_features
+                                        ):
+                                            return
 
     def probe(self, *, layer_cfg: LayerSourceConfig) -> dict[str, Any]:
         return _probe_wfs_capabilities(self, layer_cfg=layer_cfg)

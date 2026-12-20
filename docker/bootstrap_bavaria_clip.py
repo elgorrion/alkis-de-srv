@@ -36,17 +36,23 @@ def ensure_bavaria_gpkg() -> None:
     if TARGET_GPKG.exists() and TARGET_GPKG.stat().st_size > 0:
         return
     TARGET_GPKG.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = TARGET_GPKG.with_suffix(f".{os.getpid()}.tmp.gpkg")
     poly = Polygon(_FALLBACK_BAVARIA_RING_25832)
-    pyogrio.raw.write(
-        str(TARGET_GPKG),
-        layer="vg250_by",
-        driver="GPKG",
-        geometry=np.array([to_wkb(poly)], dtype=object),
-        field_data=[np.array(["09"], dtype=object), np.array(["Bayern"], dtype=object)],
-        fields=["land_code", "land_name"],
-        geometry_type="Polygon",
-        crs="EPSG:25832",
-    )
+    try:
+        pyogrio.raw.write(
+            str(tmp_path),
+            layer="vg250_by",
+            driver="GPKG",
+            geometry=np.array([to_wkb(poly)], dtype=object),
+            field_data=[np.array(["09"], dtype=object), np.array(["Bayern"], dtype=object)],
+            fields=["land_code", "land_name"],
+            geometry_type="Polygon",
+            crs="EPSG:25832",
+        )
+        os.replace(tmp_path, TARGET_GPKG)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 if __name__ == "__main__":

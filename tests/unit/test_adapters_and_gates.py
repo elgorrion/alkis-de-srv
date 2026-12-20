@@ -818,3 +818,174 @@ def test_vg250_layer_filtering_excludes_views_and_drops_untagged_rows() -> None:
         state_cfg=st_cfg,
     )
     assert row is None
+
+
+def test_gml_nested_pii_tags_rejected_fail_closed() -> None:
+    from alkis_de_srv.adapters.wfs import parse_wfs_response
+    from alkis_de_srv.normalize import PIIViolationError
+
+    nested_owner_gml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs/2.0"
+        xmlns:gml="http://www.opengis.net/gml/3.2"
+        xmlns:adv="http://www.adv-online.de/namespaces/adv/gid/7.1">
+      <wfs:member>
+        <adv:AX_Nutzung gml:id="DEHB_1">
+          <adv:eigentuemer><adv:name>Max Mustermann</adv:name></adv:eigentuemer>
+          <adv:geometrie>
+            <gml:Polygon srsName="EPSG:25832">
+              <gml:exterior><gml:LinearRing>
+                <gml:posList>
+                  480000 5880000 480020 5880000 480020 5880020 480000 5880000
+                </gml:posList>
+              </gml:LinearRing></gml:exterior>
+            </gml:Polygon>
+          </adv:geometrie>
+        </adv:AX_Nutzung>
+      </wfs:member>
+    </wfs:FeatureCollection>"""
+    with pytest.raises(PIIViolationError):
+        parse_wfs_response(nested_owner_gml, default_crs="EPSG:25832")
+
+    ext_ref_owner_gml = nested_owner_gml.replace(
+        b"<adv:eigentuemer><adv:name>Max Mustermann</adv:name></adv:eigentuemer>",
+        b"<adv:zeigtAufExternes><adv:eigentuemer>Secret</adv:eigentuemer></adv:zeigtAufExternes>",
+    )
+    with pytest.raises(PIIViolationError):
+        parse_wfs_response(ext_ref_owner_gml, default_crs="EPSG:25832")
+
+
+def test_quadtree_dedup_key_distinguishes_multipolygons_and_integer_polygons() -> None:
+    from alkis_de_srv.adapters.wfs import _feature_dedup_digest, _feature_dedup_key
+    from alkis_de_srv.models import RawFeature
+
+    mp1 = RawFeature(
+        properties={}, geometry=MultiPolygon([box(360000, 5650000, 360010, 5650010)])
+    )
+    mp2 = RawFeature(
+        properties={}, geometry=MultiPolygon([box(500000, 5800000, 500010, 5800010)])
+    )
+    assert _feature_dedup_key(mp1) != _feature_dedup_key(mp2)
+    assert _feature_dedup_digest(mp1) != _feature_dedup_digest(mp2)
+
+    p1 = RawFeature(properties={}, geometry=box(360000, 5650000, 360010, 5650010))
+    p2 = RawFeature(properties={}, geometry=box(360000, 5700000, 360010, 5700010))
+    assert _feature_dedup_key(p1) != _feature_dedup_key(p2)
+    assert _feature_dedup_digest(p1) != _feature_dedup_digest(p2)
+
+
+def test_max_features_forwarded_to_quadtree_and_local_ogr(tmp_path: Path) -> None:
+    import numpy as np
+    import pyogrio
+    from shapely import to_wkb
+
+    from alkis_de_srv.adapters import create_adapter
+    from alkis_de_srv.models import AdapterKind
+
+    reg = load_sources_registry()
+    st = reg.states["06"]
+    lcfg = st.layers[LayerName.FLURSTUECKE]
+
+    fc = {
+        "type": "FeatureCollection",
+        "numberReturned": 2,
+        "features": [
+            {
+                "type": "Feature",
+                "id": f"F_{i}",
+                "properties": {"oid": f"OID_{i}"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [
+                        [
+                            [450000 + i * 50, 5550000],
+                            [450010 + i * 50, 5550000],
+                            [450010 + i * 50, 5550010],
+                            [450000 + i * 50, 5550010],
+                            [450000 + i * 50, 5550000],
+                        ]
+                    ],
+                },
+            }
+            for i in range(2)
+        ],
+    }
+    qt = create_adapter(
+        AdapterKind.QUADTREE_WFS,
+        max_features=1,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=fc)),
+    )
+    qt_feats = qt.fetch_all(
+        land_code="06", layer=LayerName.FLURSTUECKE, state_cfg=st, layer_cfg=lcfg
+    ).features
+    assert len(qt_feats) == 1
+
+    gpkg_path = tmp_path / "local.gpkg"
+    pyogrio.raw.write(
+        str(gpkg_path),
+        layer="flurstueck",
+        driver="GPKG",
+        geometry=np.array(
+            [to_wkb(box(360000 + i * 20, 5650000, 360010 + i * 20, 5650010)) for i in range(10)],
+            dtype=object,
+        ),
+        field_data=[np.array([f"OID_{i}" for i in range(10)], dtype=object)],
+        fields=["oid"],
+        geometry_type="Polygon",
+        crs="EPSG:25832",
+    )
+    local_cfg = lcfg.model_copy(update={"adapter": AdapterKind.LOCAL_OGR, "url": str(gpkg_path)})
+    lo = create_adapter(AdapterKind.LOCAL_OGR, max_features=3)
+    feats = lo.fetch_all(
+        land_code="05",
+        layer=LayerName.FLURSTUECKE,
+        state_cfg=reg.states["05"],
+        layer_cfg=local_cfg,
+    ).features
+    assert len(feats) == 3
+
+    # Verify O(N) GPKG keyset pagination reads every feature across small chunks
+    from alkis_de_srv.adapters.bulk import read_ogr_path
+
+    all_keyset = list(read_ogr_path(gpkg_path, target_layer=LayerName.FLURSTUECKE, chunk_size=3))
+    assert [f.properties["oid"] for f in all_keyset] == [f"OID_{i}" for i in range(10)]
+
+
+def test_zip_selective_extraction_sql_derived_cte_and_cli_lpt_dependencies() -> None:
+    import zipfile
+
+    from alkis_de_srv.adapters.bulk import _select_zip_members
+    from alkis_de_srv.adapters.derived import SqlDerivedAdapter
+    from alkis_de_srv.ingest.cli import plan_ingestion_units
+
+    infos = [
+        zipfile.ZipInfo("flurstuecke.shp"),
+        zipfile.ZipInfo("flurstuecke.dbf"),
+        zipfile.ZipInfo("flurstuecke.shx"),
+        zipfile.ZipInfo("gebaeude.shp"),
+        zipfile.ZipInfo("gebaeude.dbf"),
+        zipfile.ZipInfo("nutzung.shp"),
+    ]
+    selected_names = [i.filename for i in _select_zip_members(infos, LayerName.FLURSTUECKE)]
+    assert selected_names == ["flurstuecke.shp", "flurstuecke.dbf", "flurstuecke.shx"]
+
+    derived_sql = SqlDerivedAdapter.build_katasterbezirke_union_sql(
+        land_code="15", staging_name="katasterbezirke_15_abcd1234"
+    ).as_string(None)
+    assert "WITH base_groups AS" in derived_sql
+    assert "ST_PointOnSurface(geom)" in derived_sql
+    assert "ST_PointOnSurface(\n        ST_Multi(" not in derived_sql
+
+    reg = load_sources_registry()
+    units, deps = plan_ingestion_units(
+        reg,
+        ["15", "04"],
+        [LayerName.KATASTERBEZIRKE, LayerName.FLURSTUECKE],
+    )
+    assert deps[("15", LayerName.KATASTERBEZIRKE)] == ("15", LayerName.FLURSTUECKE)
+    assert deps[("04", LayerName.KATASTERBEZIRKE)] == ("04", LayerName.FLURSTUECKE)
+    assert units.index(("15", LayerName.FLURSTUECKE)) < units.index(
+        ("15", LayerName.KATASTERBEZIRKE)
+    )
+    assert units.index(("04", LayerName.FLURSTUECKE)) < units.index(
+        ("04", LayerName.KATASTERBEZIRKE)
+    )

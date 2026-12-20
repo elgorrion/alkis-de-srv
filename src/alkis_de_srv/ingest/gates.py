@@ -9,7 +9,7 @@ from typing import Any
 from shapely.geometry import MultiPolygon
 
 from alkis_de_srv.config import StateSourceConfig
-from alkis_de_srv.models import LayerName
+from alkis_de_srv.models import LAYER_PK_COLUMNS, LayerName
 from alkis_de_srv.normalize.crs import check_within_state_bounds, prepare_buffered_boundary
 from alkis_de_srv.normalize.flstkennz import FLSTKENNZ_RE
 from alkis_de_srv.normalize.pii import enforce_canonical_allowlist
@@ -28,25 +28,10 @@ class QualityGateReport:
 
 
 def primary_key_tuple(layer: LayerName, row: dict[str, Any]) -> tuple[str, ...]:
-    if layer == LayerName.FLURSTUECKE:
-        return (str(row["land_code"]), str(row["flstkennz"]), str(row["source_oid"]))
-    if layer in (LayerName.GEBAEUDE, LayerName.NUTZUNG):
-        return (str(row["land_code"]), str(row["source_oid"]))
-    if layer == LayerName.KATASTERBEZIRKE:
-        return (
-            str(row["land_code"]),
-            str(row["bezirk_typ"]),
-            str(row["schluessel"]),
-            str(row["source_oid"]),
-        )
-    if layer == LayerName.VERWALTUNGSEINHEITEN:
-        return (
-            str(row["land_code"]),
-            str(row["ebene"]),
-            str(row["schluessel"]),
-            str(row["source_oid"]),
-        )
-    raise ValueError(f"Unsupported layer: {layer!r}")
+    pk_cols = LAYER_PK_COLUMNS.get(layer)
+    if pk_cols is None:
+        raise ValueError(f"Unsupported layer: {layer!r}")
+    return tuple(str(row[col]) for col in pk_cols)
 
 
 def run_quality_gates(

@@ -28,41 +28,66 @@ INSERT INTO {target} (
     land_code, bezirk_typ, schluessel, name, gemeinde_code, gemeinde_name,
     source_oid, source_updated_at, ingested_at, geom, label_pt
 )
+WITH base_groups AS (
+    SELECT
+        land_code,
+        gemarkung_code,
+        flur_code,
+        MAX(gemarkung_name) AS gemarkung_name,
+        MAX(gemeinde_code) AS gemeinde_code,
+        MAX(gemeinde_name) AS gemeinde_name,
+        MAX(source_updated_at) AS source_updated_at,
+        ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_UnaryUnion(ST_Collect(geom))), 3)) AS geom
+    FROM {source}
+    WHERE gemarkung_code IS NOT NULL
+    GROUP BY land_code, gemarkung_code, flur_code
+),
+fluren AS (
+    SELECT
+        land_code,
+        'flur'::text AS bezirk_typ,
+        gemarkung_code || '-' || flur_code AS schluessel,
+        COALESCE(gemarkung_name, gemarkung_code) || ' Flur ' || flur_code AS name,
+        gemeinde_code,
+        gemeinde_name,
+        'derived:flur:' || gemarkung_code || '-' || flur_code AS source_oid,
+        source_updated_at,
+        geom
+    FROM base_groups
+    WHERE flur_code IS NOT NULL
+),
+gemarkungen AS (
+    SELECT
+        land_code,
+        'gemarkung'::text AS bezirk_typ,
+        gemarkung_code AS schluessel,
+        MAX(gemarkung_name) AS name,
+        MAX(gemeinde_code) AS gemeinde_code,
+        MAX(gemeinde_name) AS gemeinde_name,
+        'derived:gemarkung:' || gemarkung_code AS source_oid,
+        MAX(source_updated_at) AS source_updated_at,
+        ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_UnaryUnion(ST_Collect(geom))), 3)) AS geom
+    FROM base_groups
+    GROUP BY land_code, gemarkung_code
+),
+combined AS (
+    SELECT * FROM gemarkungen
+    UNION ALL
+    SELECT * FROM fluren
+)
 SELECT
     land_code,
-    'gemarkung' AS bezirk_typ,
-    gemarkung_code AS schluessel,
-    MAX(gemarkung_name) AS name,
-    MAX(gemeinde_code) AS gemeinde_code,
-    MAX(gemeinde_name) AS gemeinde_name,
-    'derived:gemarkung:' || gemarkung_code AS source_oid,
-    MAX(source_updated_at) AS source_updated_at,
+    bezirk_typ,
+    schluessel,
+    name,
+    gemeinde_code,
+    gemeinde_name,
+    source_oid,
+    source_updated_at,
     now() AS ingested_at,
-    ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_UnaryUnion(ST_Collect(geom))), 3)) AS geom,
-    ST_PointOnSurface(
-        ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_UnaryUnion(ST_Collect(geom))), 3))
-    ) AS label_pt
-FROM {source}
-WHERE gemarkung_code IS NOT NULL
-GROUP BY land_code, gemarkung_code
-UNION ALL
-SELECT
-    land_code,
-    'flur' AS bezirk_typ,
-    gemarkung_code || '-' || flur_code AS schluessel,
-    COALESCE(MAX(gemarkung_name), gemarkung_code) || ' Flur ' || flur_code AS name,
-    MAX(gemeinde_code) AS gemeinde_code,
-    MAX(gemeinde_name) AS gemeinde_name,
-    'derived:flur:' || gemarkung_code || '-' || flur_code AS source_oid,
-    MAX(source_updated_at) AS source_updated_at,
-    now() AS ingested_at,
-    ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_UnaryUnion(ST_Collect(geom))), 3)) AS geom,
-    ST_PointOnSurface(
-        ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_UnaryUnion(ST_Collect(geom))), 3))
-    ) AS label_pt
-FROM {source}
-WHERE gemarkung_code IS NOT NULL AND flur_code IS NOT NULL
-GROUP BY land_code, gemarkung_code, flur_code;
+    geom,
+    ST_PointOnSurface(geom) AS label_pt
+FROM combined;
 """
         ).format(target=target_staging, source=source_partition)
 

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncGenerator, Generator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +18,8 @@ from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from psycopg import sql
+from psycopg_pool import ConnectionPool, PoolTimeout
+from pyproj.exceptions import CRSError
 from shapely.geometry import box, mapping
 
 from alkis_de_srv import __version__
@@ -35,8 +41,10 @@ from alkis_de_srv.models import (
     SourceMode,
     StateCoverageResponse,
     StatusResponse,
+    default_source_mode,
 )
 from alkis_de_srv.normalize import PIIViolationError, normalize_batch, reproject_geometry
+from alkis_de_srv.normalize.crs import AxisOrderError, _get_transformer
 
 
 def _parse_bbox_25832(bbox_str: str, crs: str) -> tuple[float, float, float, float]:
@@ -52,21 +60,17 @@ def _parse_bbox_25832(bbox_str: str, crs: str) -> tuple[float, float, float, flo
 
     if crs.upper() in ("EPSG:25832", "25832"):
         return (minx, miny, maxx, maxy)
-    rect = reproject_geometry(box(minx, miny, maxx, maxy), source_crs=crs, auto_fix_axis=False)
-    b = rect.bounds
+    try:
+        # Run axis-order sanity guard on the input bbox before densified bounds transform.
+        reproject_geometry(box(minx, miny, maxx, maxy), source_crs=crs, auto_fix_axis=False)
+        b = _get_transformer(crs, "EPSG:25832").transform_bounds(
+            minx, miny, maxx, maxy, densify_pts=8
+        )
+    except (CRSError, AxisOrderError, ValueError) as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid CRS or bbox axis order: {exc}"
+        ) from exc
     return (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
-
-
-def _default_source_mode(profile: DeploymentProfile, capability: CapabilityClass) -> SourceMode:
-    if capability == CapabilityClass.OPEN_RASTER_NO_NUMBERS:
-        return SourceMode.RASTER_PROXY
-    if capability == CapabilityClass.UNAVAILABLE:
-        return SourceMode.UNAVAILABLE
-    if profile == DeploymentProfile.LITE:
-        return SourceMode.LIVE_UPSTREAM
-    if capability == CapabilityClass.OPEN_VECTOR_DERIVED:
-        return SourceMode.DERIVED_SQL
-    return SourceMode.CENTRAL_POSTGIS
 
 
 def _intersecting_states_from_bboxes(
@@ -83,13 +87,16 @@ def _intersecting_states_from_bboxes(
     return matched
 
 
-def _db_connect(settings: AppSettings) -> psycopg.Connection[Any] | None:
-    if settings.alkis_profile == DeploymentProfile.LITE:
-        return None
-    try:
-        return psycopg.connect(settings.database_url, connect_timeout=3)
-    except psycopg.OperationalError:
-        return None
+@lru_cache(maxsize=16)
+def _load_maplibre_style_cached(style_path_str: str, base_url: str) -> dict[str, Any]:
+    raw_text = Path(style_path_str).read_text(encoding="utf-8")
+    rendered = raw_text.replace("{{PUBLIC_BASE_URL}}", base_url)
+    return dict(json.loads(rendered))
+
+
+@lru_cache(maxsize=32)
+def _load_qml_cached(qml_path_str: str) -> str:
+    return Path(qml_path_str).read_text(encoding="utf-8")
 
 
 def create_app(
@@ -105,10 +112,57 @@ def create_app(
         autoescape=select_autoescape(["xml", "html", "j2"]),
     )
 
+    pool: ConnectionPool[psycopg.Connection[Any]] | None = None
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
+        nonlocal pool
+        if cfg.alkis_profile == DeploymentProfile.CENTRAL:
+            pool = ConnectionPool(
+                conninfo=cfg.database_url,
+                min_size=1,
+                max_size=16,
+                open=False,
+                timeout=3.0,
+                kwargs={"connect_timeout": 3},
+            )
+            pool.open(wait=False)
+        try:
+            yield
+        finally:
+            if pool is not None:
+                pool.close()
+                pool = None
+
+    @contextmanager
+    def db_connection() -> Generator[psycopg.Connection[Any] | None]:
+        if cfg.alkis_profile == DeploymentProfile.LITE:
+            yield None
+            return
+        if pool is not None:
+            try:
+                with pool.connection(timeout=3.0) as conn:
+                    yield conn
+                return
+            except (psycopg.OperationalError, PoolTimeout):
+                yield None
+                return
+        conn: psycopg.Connection[Any] | None = None
+        try:
+            conn = psycopg.connect(cfg.database_url, connect_timeout=3)
+        except psycopg.OperationalError:
+            yield None
+            return
+        try:
+            yield conn
+        finally:
+            conn.close()
+
     app = FastAPI(
         title="alkis-de-srv",
         version=__version__,
         description="Germany-wide, schema-normalized, Zero-PII ALKIS cadastral service API.",
+        lifespan=lifespan,
     )
 
     @app.get("/")
@@ -148,33 +202,36 @@ def create_app(
     @app.get("/v1/coverage", response_model=CoverageMatrixResponse)
     def get_coverage() -> CoverageMatrixResponse:
         db_rows: dict[tuple[str, str], dict[str, Any]] = {}
-        conn = _db_connect(cfg)
-        if conn is not None:
-            try:
-                with conn, conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        SELECT land_code, layer_name, capability_class::text, source_mode,
-                               source_stand_date, last_success_at, last_status,
-                               feature_count, license_id, license_url, attribution_text
-                        FROM meta.state_layer_status
-                        """
-                    )
-                    for row in cur.fetchall():
-                        db_rows[(row[0], row[1])] = {
-                            "capability_class": row[2],
-                            "source_mode": row[3],
-                            "source_stand_date": row[4],
-                            "last_success_at": row[5],
-                            "last_status": row[6],
-                            "feature_count": int(row[7] or 0),
-                            "license_id": row[8],
-                            "license_url": row[9],
-                            "attribution_text": row[10],
-                        }
-            except psycopg.Error:
-                db_rows = {}
+        with db_connection() as conn:
+            if conn is not None:
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            SELECT land_code, layer_name, capability_class::text, source_mode,
+                                   source_stand_date, last_success_at, last_status,
+                                   feature_count, license_id, license_url, attribution_text
+                            FROM meta.state_layer_status
+                            """
+                        )
+                        for row in cur.fetchall():
+                            db_rows[(row[0], row[1])] = {
+                                "capability_class": row[2],
+                                "source_mode": row[3],
+                                "source_stand_date": row[4],
+                                "last_success_at": row[5],
+                                "last_status": row[6],
+                                "feature_count": int(row[7] or 0),
+                                "license_id": row[8],
+                                "license_url": row[9],
+                                "attribution_text": row[10],
+                            }
+                    conn.commit()
+                except psycopg.Error:
+                    conn.rollback()
+                    db_rows = {}
 
+        lite_mode = cfg.alkis_profile == DeploymentProfile.LITE
         states_out: list[StateCoverageResponse] = []
         for code in ALL_STATE_CODES:
             st = reg.states[code]
@@ -199,10 +256,8 @@ def create_app(
                     layers_map[lyr] = CoverageLayerSummary(
                         layer_name=lyr,
                         capability_class=lcfg.capability,
-                        source_mode=_default_source_mode(cfg.alkis_profile, lcfg.capability),
-                        last_status="live"
-                        if cfg.alkis_profile == DeploymentProfile.LITE
-                        else "pending",
+                        source_mode=default_source_mode(lcfg.capability, lite_mode=lite_mode),
+                        last_status="live" if lite_mode else "pending",
                         feature_count=0,
                         license_id=st.license_id,
                         license_url=reg.license_url_for(st.license_id),
@@ -233,58 +288,59 @@ def create_app(
                 state_layer_counts={},
                 recent_runs=[],
             )
-        conn = _db_connect(cfg)
-        if conn is None:
-            return StatusResponse(
-                profile=cfg.alkis_profile,
-                healthy=False,
-                database_connected=False,
-            )
-
         counts: dict[str, int] = {}
         runs: list[IngestionRunStatus] = []
-        try:
-            with conn, conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT layer_name, COALESCE(SUM(feature_count), 0)
-                    FROM meta.state_layer_status
-                    GROUP BY layer_name
-                    """
+        with db_connection() as conn:
+            if conn is None:
+                return StatusResponse(
+                    profile=cfg.alkis_profile,
+                    healthy=False,
+                    database_connected=False,
                 )
-                for lyr_name, total in cur.fetchall():
-                    counts[str(lyr_name)] = int(total)
-
-                cur.execute(
-                    """
-                    SELECT run_id::text, land_code, layer_name, started_at, finished_at,
-                           status, rows_staged, rows_invalid_fixed, duration_s, error_detail
-                    FROM meta.ingestion_runs
-                    ORDER BY started_at DESC
-                    LIMIT 50
-                    """
-                )
-                for r in cur.fetchall():
-                    runs.append(
-                        IngestionRunStatus(
-                            run_id=r[0],
-                            land_code=r[1],
-                            layer_name=r[2],
-                            started_at=r[3],
-                            finished_at=r[4],
-                            status=r[5],
-                            rows_staged=int(r[6] or 0),
-                            rows_invalid_fixed=int(r[7] or 0),
-                            duration_s=r[8],
-                            error_detail=r[9],
-                        )
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT layer_name, COALESCE(SUM(feature_count), 0)
+                        FROM meta.state_layer_status
+                        GROUP BY layer_name
+                        """
                     )
-        except psycopg.Error:
-            return StatusResponse(
-                profile=cfg.alkis_profile,
-                healthy=False,
-                database_connected=True,
-            )
+                    for lyr_name, total in cur.fetchall():
+                        counts[str(lyr_name)] = int(total)
+
+                    cur.execute(
+                        """
+                        SELECT run_id::text, land_code, layer_name, started_at, finished_at,
+                               status, rows_staged, rows_invalid_fixed, duration_s, error_detail
+                        FROM meta.ingestion_runs
+                        ORDER BY started_at DESC
+                        LIMIT 50
+                        """
+                    )
+                    for r in cur.fetchall():
+                        runs.append(
+                            IngestionRunStatus(
+                                run_id=r[0],
+                                land_code=r[1],
+                                layer_name=r[2],
+                                started_at=r[3],
+                                finished_at=r[4],
+                                status=r[5],
+                                rows_staged=int(r[6] or 0),
+                                rows_invalid_fixed=int(r[7] or 0),
+                                duration_s=r[8],
+                                error_detail=r[9],
+                            )
+                        )
+                conn.commit()
+            except psycopg.Error:
+                conn.rollback()
+                return StatusResponse(
+                    profile=cfg.alkis_profile,
+                    healthy=False,
+                    database_connected=True,
+                )
 
         return StatusResponse(
             profile=cfg.alkis_profile,
@@ -302,23 +358,26 @@ def create_app(
         bbox_25832 = _parse_bbox_25832(bbox, crs) if bbox else None
         matched_codes: list[str] = []
 
-        conn = _db_connect(cfg)
-        if conn is not None and bbox_25832 is not None:
-            try:
-                with conn, conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        SELECT land_code
-                        FROM meta.state_boundaries
-                        WHERE geom && ST_MakeEnvelope(%s, %s, %s, %s, 25832)
-                          AND ST_Intersects(geom, ST_MakeEnvelope(%s, %s, %s, %s, 25832))
-                        ORDER BY land_code
-                        """,
-                        (*bbox_25832, *bbox_25832),
-                    )
-                    matched_codes = [str(r[0]) for r in cur.fetchall()]
-            except psycopg.Error:
-                matched_codes = []
+        if bbox_25832 is not None:
+            with db_connection() as conn:
+                if conn is not None:
+                    try:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                """
+                                SELECT land_code
+                                FROM meta.state_boundaries
+                                WHERE geom && ST_MakeEnvelope(%s, %s, %s, %s, 25832)
+                                  AND ST_Intersects(geom, ST_MakeEnvelope(%s, %s, %s, %s, 25832))
+                                ORDER BY land_code
+                                """,
+                                (*bbox_25832, *bbox_25832),
+                            )
+                            matched_codes = [str(r[0]) for r in cur.fetchall()]
+                        conn.commit()
+                    except psycopg.Error:
+                        conn.rollback()
+                        matched_codes = []
 
         if not matched_codes:
             matched_codes = _intersecting_states_from_bboxes(reg, bbox_25832)
@@ -375,10 +434,6 @@ def create_app(
                 results=[],
             )
 
-        conn = _db_connect(cfg)
-        if conn is None:
-            raise HTTPException(status_code=503, detail="PostGIS database is unavailable")
-
         clauses: list[sql.SQL] = []
         params: list[Any] = []
         if flstkennz:
@@ -388,8 +443,14 @@ def create_app(
             clauses.append(sql.SQL("land_code = %s"))
             params.append(land_code.strip().zfill(2))
         if gemarkung:
-            clauses.append(sql.SQL("(gemarkung_code = %s OR gemarkung_name ILIKE %s)"))
-            params.extend([gemarkung.strip(), f"%{gemarkung.strip()}%"])
+            gmk = gemarkung.strip()
+            if gmk.isdigit():
+                # Numeric Gemarkung key uses the composite B-tree index directly (avoids Seq Scan).
+                clauses.append(sql.SQL("gemarkung_code = %s"))
+                params.append(gmk)
+            else:
+                clauses.append(sql.SQL("gemarkung_name ILIKE %s"))
+                params.append(f"%{gmk}%")
         if zaehler:
             clauses.append(sql.SQL("zaehler = %s"))
             params.append(zaehler.strip())
@@ -402,41 +463,51 @@ def create_app(
 
         query = sql.SQL(
             """
+            WITH matched AS (
+                SELECT land_code, land_name, flstkennz, gemarkung_code, gemarkung_name,
+                       flur_code, zaehler, nenner, flurstueck_label, amtliche_flaeche,
+                       gemeinde_name, lagebezeichnung, label_pt, geom
+                FROM public.flurstuecke
+                WHERE {where}
+                ORDER BY flstkennz
+                LIMIT %s
+            )
             SELECT land_code, land_name, flstkennz, gemarkung_code, gemarkung_name,
                    flur_code, zaehler, nenner, flurstueck_label, amtliche_flaeche,
                    gemeinde_name, lagebezeichnung,
                    ST_X(label_pt), ST_Y(label_pt),
                    ST_XMin(geom), ST_YMin(geom), ST_XMax(geom), ST_YMax(geom)
-            FROM public.flurstuecke
-            WHERE {where}
-            ORDER BY flstkennz
-            LIMIT %s
+            FROM matched
             """
         ).format(where=where_sql)
 
         hits: list[ParcelSearchHit] = []
-        with conn, conn.cursor() as cur:
-            cur.execute(query, params)
-            for r in cur.fetchall():
-                hits.append(
-                    ParcelSearchHit(
-                        land_code=r[0],
-                        land_name=r[1],
-                        flstkennz=r[2],
-                        gemarkung_code=r[3],
-                        gemarkung_name=r[4],
-                        flur_code=r[5],
-                        zaehler=r[6],
-                        nenner=r[7],
-                        flurstueck_label=r[8],
-                        amtliche_flaeche=r[9],
-                        gemeinde_name=r[10],
-                        lagebezeichnung=r[11],
-                        source_mode=SourceMode.CENTRAL_POSTGIS,
-                        centroid_25832=[float(r[12]), float(r[13])],
-                        bbox_25832=[float(r[14]), float(r[15]), float(r[16]), float(r[17])],
+        with db_connection() as conn:
+            if conn is None:
+                raise HTTPException(status_code=503, detail="PostGIS database is unavailable")
+            with conn.cursor() as cur:
+                cur.execute(query, params)
+                for r in cur.fetchall():
+                    hits.append(
+                        ParcelSearchHit(
+                            land_code=r[0],
+                            land_name=r[1],
+                            flstkennz=r[2],
+                            gemarkung_code=r[3],
+                            gemarkung_name=r[4],
+                            flur_code=r[5],
+                            zaehler=r[6],
+                            nenner=r[7],
+                            flurstueck_label=r[8],
+                            amtliche_flaeche=r[9],
+                            gemeinde_name=r[10],
+                            lagebezeichnung=r[11],
+                            source_mode=SourceMode.CENTRAL_POSTGIS,
+                            centroid_25832=[float(r[12]), float(r[13])],
+                            bbox_25832=[float(r[14]), float(r[15]), float(r[16]), float(r[17])],
+                        )
                     )
-                )
+            conn.commit()
 
         return ParcelSearchResponse(
             query=query_echo,
@@ -469,6 +540,9 @@ def create_app(
         )
         if not codes:
             raise HTTPException(status_code=404, detail="No German federal state matches bbox")
+        for code in codes:
+            if code not in reg.states:
+                raise HTTPException(status_code=400, detail=f"Unknown land_code: {code}")
 
         proxy = LiveWfsProxyAdapter(
             max_bbox_km2=cfg.live_proxy_max_bbox_km2,
@@ -476,17 +550,18 @@ def create_app(
             user_agent=cfg.user_agent,
             transport=live_transport,
         )
-        geojson_features: list[dict[str, Any]] = []
         skipped_raster_states: list[str] = []
-
+        vector_codes: list[str] = []
         for code in codes:
-            if code not in reg.states:
-                raise HTTPException(status_code=400, detail=f"Unknown land_code: {code}")
-            st_cfg = reg.states[code]
-            lcfg = st_cfg.layers[layer]
+            lcfg = reg.states[code].layers[layer]
             if lcfg.capability == CapabilityClass.OPEN_RASTER_NO_NUMBERS:
                 skipped_raster_states.append(code)
-                continue
+            else:
+                vector_codes.append(code)
+
+        def _fetch_and_normalize(code: str) -> list[dict[str, Any]]:
+            st_cfg = reg.states[code]
+            lcfg = st_cfg.layers[layer]
             try:
                 raw_feats = proxy.fetch_bbox(
                     bbox_25832=bbox_25832,
@@ -521,6 +596,8 @@ def create_app(
                     status_code=502,
                     detail=f"Zero-PII gate blocked upstream payload ({code})",
                 ) from exc
+
+            out: list[dict[str, Any]] = []
             for row in norm.rows:
                 geom = row.pop("geom")
                 row.pop("label_pt", None)
@@ -528,13 +605,23 @@ def create_app(
                     k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in row.items()
                 }
                 clean_props["source_mode"] = SourceMode.LIVE_UPSTREAM.value
-                geojson_features.append(
+                out.append(
                     {
                         "type": "Feature",
                         "geometry": mapping(geom),
                         "properties": clean_props,
                     }
                 )
+            return out
+
+        geojson_features: list[dict[str, Any]] = []
+        if len(vector_codes) > 1 and live_transport is None:
+            with ThreadPoolExecutor(max_workers=min(4, len(vector_codes))) as exec_pool:
+                for state_feats in exec_pool.map(_fetch_and_normalize, vector_codes):
+                    geojson_features.extend(state_feats)
+        else:
+            for code in vector_codes:
+                geojson_features.extend(_fetch_and_normalize(code))
 
         return JSONResponse(
             content={
@@ -586,9 +673,9 @@ def create_app(
         style_path = cfg.styles_dir / "alkis-cadastre.style.json"
         if not style_path.exists():
             raise HTTPException(status_code=404, detail="MapLibre style not found")
-        raw_text = style_path.read_text(encoding="utf-8")
-        rendered = raw_text.replace("{{PUBLIC_BASE_URL}}", cfg.normalized_base_url)
-        return JSONResponse(content=json.loads(rendered))
+        return JSONResponse(
+            content=_load_maplibre_style_cached(str(style_path), cfg.normalized_base_url)
+        )
 
     @app.get("/v1/styles/{style_name}.qml")
     def get_qml_style(style_name: str) -> PlainTextResponse:
@@ -597,7 +684,7 @@ def create_app(
         if not qml_path.exists():
             raise HTTPException(status_code=404, detail=f"QML style '{safe_name}.qml' not found")
         return PlainTextResponse(
-            content=qml_path.read_text(encoding="utf-8"),
+            content=_load_qml_cached(str(qml_path)),
             media_type="application/xml; charset=utf-8",
         )
 

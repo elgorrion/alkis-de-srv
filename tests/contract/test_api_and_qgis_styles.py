@@ -284,3 +284,9 @@ def test_live_proxy_blocks_nested_owner_payload_with_502() -> None:
         assert r2.status_code == 502
         for secret in ("SECRET_ID_MARK", "owner_SECRET_KEY", "SECRET_OID_MARK"):
             assert secret not in r2.text
+
+    # Invalid CRS or swapped axis order in bbox returns HTTP 400 (never HTTP 500)
+    bad_crs = client.get("/v1/attributions?bbox=360000,5650000,360500,5650500&crs=EPSG:9999999")
+    assert bad_crs.status_code == 400
+    swapped_bbox = client.get("/v1/attributions?bbox=5650000,360000,5650500,360500&crs=EPSG:25833")
+    assert swapped_bbox.status_code == 400

@@ -39,7 +39,7 @@ def _lower_props(props: dict[str, Any]) -> dict[str, Any]:
 
 def _pick(props: dict[str, Any], *keys: str) -> Any:
     for key in keys:
-        val = props.get(key.lower())
+        val = props.get(key)
         if val is not None and val != "":
             return val
     return None
@@ -104,7 +104,10 @@ def _as_date(val: Any) -> date | None:
 
 
 def _source_oid(
-    props: dict[str, Any], raw_hint: str | None, fallback_seed: str, geom_wkb: bytes | None = None
+    props: dict[str, Any],
+    raw_hint: str | None,
+    fallback_seed: str,
+    geom: Any | None = None,
 ) -> str:
     oid = _pick(
         props,
@@ -126,8 +129,8 @@ def _source_oid(
     hint_str = _as_str(raw_hint)
     if hint_str is not None:
         return hint_str
-    if geom_wkb is not None:
-        return f"{fallback_seed}:{hashlib.sha256(geom_wkb).hexdigest()[:16]}"
+    if geom is not None:
+        return f"{fallback_seed}:{hashlib.sha256(geom.wkb).hexdigest()[:16]}"
     return fallback_seed
 
 
@@ -242,9 +245,9 @@ def _map_gebaeude(
     *,
     land_code: str,
     raw_hint: str | None,
-    geom_wkb: bytes | None = None,
+    geom: Any | None = None,
 ) -> dict[str, Any]:
-    oid = _source_oid(props, raw_hint, fallback_seed=f"{land_code}_geb", geom_wkb=geom_wkb)
+    oid = _source_oid(props, raw_hint, fallback_seed=f"{land_code}_geb", geom=geom)
     funktion = _as_str(
         _pick(
             props,
@@ -382,7 +385,7 @@ def _map_katasterbezirke(
                 "gmk",
                 "fln",
                 "kennz",
-                "name" if mapper == SchemaMapperKind.BE_ALKIS else "schluessel",
+                *(("name",) if mapper == SchemaMapperKind.BE_ALKIS else ()),
             )
         )
         or f"{land_code}0000"
@@ -405,7 +408,7 @@ def _map_katasterbezirke(
     oid = _source_oid(props, raw_hint, fallback_seed=f"{land_code}_{bezirk_typ}_{schluessel}")
     updated = _as_date(_pick(props, "aktualit", "beginnt", "beginn", "beg", "stand"))
     if mapper == SchemaMapperKind.BY_OPENDATA and name is None:
-        name = _as_str(_pick(props, "gmk_name", "gemarkung_txt"))
+        name = _as_str(_pick(props, "gemarkung_txt"))
     return {
         "land_code": land_code,
         "bezirk_typ": bezirk_typ,
@@ -464,7 +467,7 @@ def _map_verwaltungseinheiten(
                     "kreis_id",
                     "landschl",
                     "gemeindeschluessel",
-                    "name" if mapper == SchemaMapperKind.BE_ALKIS else "schluessel",
+                    *(("name",) if mapper == SchemaMapperKind.BE_ALKIS else ()),
                 )
             )
             or land_code
@@ -557,7 +560,7 @@ def normalize_feature(
             props,
             land_code=land_code,
             raw_hint=raw.source_oid_hint,
-            geom_wkb=geom.wkb,
+            geom=geom,
         )
     elif layer == LayerName.NUTZUNG:
         record = _map_nutzung(

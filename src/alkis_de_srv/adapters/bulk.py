@@ -9,7 +9,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Iterator
-from email.utils import parsedate_to_datetime
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
@@ -20,13 +20,16 @@ from shapely import from_wkb
 
 from alkis_de_srv.adapters.base import (
     AdapterError,
-    FetchBatch,
     FetchStream,
     SourceAdapter,
     build_http_client,
+    conditional_headers_for_token,
+    download_to_cache,
     get_with_retry,
     is_ogc_capabilities_ok,
+    normalize_version_token,
     resolve_basic_auth,
+    response_version_token,
 )
 from alkis_de_srv.adapters.wfs import parse_wfs_response
 from alkis_de_srv.config import LayerSourceConfig, StateSourceConfig
@@ -34,8 +37,14 @@ from alkis_de_srv.models import LayerName, RawFeature
 
 _HREF_ZIP_RE = re.compile(r'href=["\']([^"\']+\.zip)["\']', re.IGNORECASE)
 _KML_ZIP_RE = re.compile(r"https?://[^\s<>\"']+\.zip", re.IGNORECASE)
-_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _STAC_DATE_SUFFIX_RE = re.compile(r"^(.+?)_(\d{6,8})$")
+_VECTOR_SUFFIXES = (".gpkg", ".shp", ".gml", ".geojson")
+_SHP_SIDECAR_SUFFIXES = (".shp", ".dbf", ".shx", ".prj", ".cpg", ".qpj", ".sbn", ".sbx", ".xml")
+
+# Preserve backward-compatible module-private aliases used by unit tests.
+_normalize_version_token = normalize_version_token
+_conditional_headers_for_token = conditional_headers_for_token
+_response_version_token = response_version_token
 
 _LAYER_MATCH_HINTS: dict[LayerName, tuple[str, ...]] = {
     LayerName.FLURSTUECKE: ("flurst", "parcel"),
@@ -93,55 +102,135 @@ def read_ogr_path(
     max_features: int | None = None,
     chunk_size: int = 50_000,
 ) -> Iterator[RawFeature]:
-    """Stream features in bounded chunks from a local GPKG/SHP/GML/GeoJSON file via pyogrio."""
+    """Stream features in O(N) bounded chunks from a local GPKG/SHP/GML/GeoJSON file via pyogrio."""
     chosen = layer_names or _select_ogr_layers(path, target_layer)
+    suffix = path.suffix.lower()
     emitted = 0
+
     for ogr_layer in chosen:
+        info = pyogrio.read_info(str(path), layer=ogr_layer)
+        total_features = info.get("features")
+        fid_col = str(info.get("fid_column") or "").strip()
+        use_gpkg_keyset = (
+            suffix == ".gpkg"
+            and bool(fid_col)
+            and '"' not in fid_col
+            and (total_features is None or total_features > chunk_size)
+        )
+        single_pass = (
+            suffix in (".geojson", ".gml")
+            or (isinstance(total_features, int) and 0 <= total_features <= chunk_size)
+        )
+
         offset = 0
+        last_fid: int | None = None
         while True:
             remaining = (max_features - emitted) if max_features is not None else None
             if remaining is not None and remaining <= 0:
                 return
-            read_limit = min(chunk_size, remaining) if remaining is not None else chunk_size
+            if single_pass:
+                read_limit = remaining
+                read_kwargs: dict[str, Any] = {"max_features": read_limit}
+            elif use_gpkg_keyset:
+                read_limit = min(chunk_size, remaining) if remaining is not None else chunk_size
+                read_kwargs = {
+                    "where": f'"{fid_col}" > {last_fid}' if last_fid is not None else None,
+                    "max_features": read_limit,
+                }
+            else:
+                # Shapefile (.shx random seek is O(1)) or fallback driver
+                read_limit = min(chunk_size, remaining) if remaining is not None else chunk_size
+                read_kwargs = {"skip_features": offset, "max_features": read_limit}
+
             meta, fids, geometry_wkb, field_data = pyogrio.raw.read(
                 str(path),
                 layer=ogr_layer,
-                skip_features=offset,
-                max_features=read_limit,
+                return_fids=True,
+                **read_kwargs,
             )
-            crs_str = meta.get("crs") or default_crs
+            crs_str = str(meta.get("crs") or default_crs)
             fields: list[str] = list(meta.get("fields", []))
             count = len(geometry_wkb)
             if count == 0:
                 break
+
+            geoms = from_wkb(geometry_wkb)
+            col_lists = [
+                col.tolist() if hasattr(col, "tolist") else list(col) for col in field_data
+            ]
+            fids_list = fids.tolist() if (fids is not None and hasattr(fids, "tolist")) else None
+
             for idx in range(count):
-                wkb_bytes = geometry_wkb[idx]
-                if wkb_bytes is None:
+                geom = geoms[idx]
+                if geom is None:
                     continue
-                geom = from_wkb(wkb_bytes)
-                props: dict[str, Any] = {}
-                for col_idx, col_name in enumerate(fields):
-                    val = field_data[col_idx][idx]
-                    if hasattr(val, "item"):
-                        val = val.item()
-                    props[col_name] = val
-                if fids is not None and len(fids) > idx:
-                    fid = f"{path.stem}:{ogr_layer}:{fids[idx]}"
+                props = {
+                    col_name: col_lists[col_idx][idx] for col_idx, col_name in enumerate(fields)
+                }
+                if fids_list is not None and idx < len(fids_list):
+                    fid = f"{path.stem}:{ogr_layer}:{fids_list[idx]}"
                 else:
                     fid = f"{path.stem}:{ogr_layer}:{offset + idx}"
                 yield RawFeature(
                     properties=props,
                     geometry=geom,
-                    source_crs=str(crs_str),
+                    source_crs=crs_str,
                     feature_type=ogr_layer,
                     source_oid_hint=fid,
                 )
                 emitted += 1
                 if max_features is not None and emitted >= max_features:
                     return
-            offset += count
-            if count < read_limit:
+
+            if single_pass:
                 break
+            if use_gpkg_keyset:
+                if fids_list is None or not fids_list:
+                    break
+                next_fid = int(fids_list[-1])
+                if last_fid is not None and next_fid <= last_fid:
+                    break
+                last_fid = next_fid
+            else:
+                offset += count
+            if read_limit is not None and count < read_limit:
+                break
+
+
+def _select_zip_members(
+    infos: list[zipfile.ZipInfo], target_layer: LayerName
+) -> list[zipfile.ZipInfo]:
+    """Select only target-layer vector files (and matching shapefile sidecars) before extracting."""
+    safe_files = [
+        info
+        for info in infos
+        if not info.is_dir()
+        and not Path(info.filename).is_absolute()
+        and ".." not in Path(info.filename).parts
+    ]
+    vector_infos = [
+        info for info in safe_files if Path(info.filename).suffix.lower() in _VECTOR_SUFFIXES
+    ]
+    if len(vector_infos) <= 1:
+        return safe_files
+
+    matched = [
+        info for info in vector_infos if _name_matches_layer(Path(info.filename).stem, target_layer)
+    ]
+    if not matched:
+        return safe_files
+
+    allowed_stems = {
+        (Path(info.filename).parent.as_posix().lower(), Path(info.filename).stem.lower())
+        for info in matched
+    }
+    selected: list[zipfile.ZipInfo] = []
+    for info in safe_files:
+        p = Path(info.filename)
+        key = (p.parent.as_posix().lower(), p.stem.lower())
+        if info in matched or (key in allowed_stems and p.suffix.lower() in _SHP_SIDECAR_SUFFIXES):
+            selected.append(info)
+    return selected
 
 
 def read_zip_archive(
@@ -151,15 +240,14 @@ def read_zip_archive(
     default_crs: str = "EPSG:25832",
     max_features: int | None = None,
 ) -> Iterator[RawFeature]:
-    """Extract supported vector datasets (.gpkg, .shp, .gml) from a ZIP archive and stream them."""
+    """Extract only matching vector datasets (.gpkg, .shp, .gml) from a ZIP archive and stream."""
     with tempfile.TemporaryDirectory(prefix="alkis_zip_") as tmpdir:
         tmp = Path(tmpdir)
         with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(tmp)
+            for member in _select_zip_members(zf.infolist(), target_layer):
+                zf.extract(member, tmp)
         candidates = sorted(
-            p
-            for p in tmp.rglob("*")
-            if p.is_file() and p.suffix.lower() in (".gpkg", ".shp", ".gml", ".geojson")
+            p for p in tmp.rglob("*") if p.is_file() and p.suffix.lower() in _VECTOR_SUFFIXES
         )
         if len(candidates) > 1:
             filtered = [p for p in candidates if _name_matches_layer(p.stem, target_layer)]
@@ -195,8 +283,6 @@ def discover_bulk_urls(
 
     text = content.decode("utf-8", errors="replace")
     if "json" in lower_ct or text.lstrip().startswith("{"):
-        import json
-
         data = json.loads(text)
         urls: list[str] = []
         # STAC FeatureCollection (Niedersachsen): keep latest dated snapshot per series + 1 asset
@@ -252,45 +338,6 @@ def discover_bulk_urls(
     return list(dict.fromkeys(urljoin(index_url, h) for h in hrefs))
 
 
-def _normalize_version_token(token: str | None) -> str | None:
-    """Normalize both typed tokens and legacy untyped validators from earlier revisions."""
-    if not token:
-        return None
-    if token.startswith(("etag:", "lm:", "sha256:")):
-        return token
-    if _HEX64_RE.match(token):
-        return f"sha256:{token.lower()}"
-    try:
-        parsedate_to_datetime(token)
-    except TypeError, ValueError:
-        return f"etag:{token}"
-    return f"lm:{token}"
-
-
-def _conditional_headers_for_token(token: str | None) -> dict[str, str]:
-    norm = _normalize_version_token(token)
-    if not norm:
-        return {}
-    if norm.startswith("etag:"):
-        return {"If-None-Match": norm[5:]}
-    if norm.startswith("lm:"):
-        return {"If-Modified-Since": norm[3:]}
-    return {}
-
-
-def _response_version_token(resp: httpx.Response, *, content_sha256: str | None = None) -> str:
-    if etag := resp.headers.get("etag"):
-        return f"etag:{etag}"
-    if lm := resp.headers.get("last-modified"):
-        return f"lm:{lm}"
-    digest = (
-        content_sha256
-        if content_sha256 is not None
-        else hashlib.sha256(resp.content).hexdigest()
-    )
-    return f"sha256:{digest}"
-
-
 class BulkGpkgIndexAdapter(SourceAdapter):
     """Streams GPKG or GPKG-in-ZIP archives with index + per-archive ETag/Last-Modified caching."""
 
@@ -300,6 +347,7 @@ class BulkGpkgIndexAdapter(SourceAdapter):
         max_archives: int | None = None,
         max_features: int | None = None,
         cache_dir: Path | None = None,
+        max_http_workers: int = 4,
         timeout_s: float = 120.0,
         user_agent: str = "alkis-de-srv/0.1.0",
         transport: httpx.BaseTransport | None = None,
@@ -308,74 +356,7 @@ class BulkGpkgIndexAdapter(SourceAdapter):
         self.max_archives = max_archives
         self.max_features = max_features
         self.cache_dir = cache_dir
-
-    def _fetch_archive_with_cache(
-        self,
-        client: httpx.Client,
-        archive_url: str,
-        *,
-        extra_headers: dict[str, str] | None = None,
-    ) -> tuple[Path | None, Path | None, bytes | None, str]:
-        """Stream archive_url into cache_dir using ETag/Last-Modified without buffering in RAM.
-
-        Returns (cached_data_path, cached_meta_path, raw_bytes_or_none, version_token).
-        """
-        if self.cache_dir is None:
-            resp = client.get(archive_url, headers=extra_headers or {})
-            resp.raise_for_status()
-            return None, None, resp.content, _response_version_token(resp)
-
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        url_hash = hashlib.sha256(archive_url.encode("utf-8")).hexdigest()[:16]
-        suffix = Path(archive_url.split("?", 1)[0]).suffix.lower() or ".zip"
-        data_path = self.cache_dir / f"{url_hash}{suffix}"
-        meta_path = self.cache_dir / f"{url_hash}.meta.json"
-
-        req_headers: dict[str, str] = dict(extra_headers or {})
-        cached_meta: dict[str, str] = {}
-        if data_path.exists() and meta_path.exists():
-            try:
-                cached_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            except OSError, ValueError:
-                cached_meta = {}
-            if cached_meta.get("etag"):
-                req_headers["If-None-Match"] = cached_meta["etag"]
-            if cached_meta.get("last_modified"):
-                req_headers["If-Modified-Since"] = cached_meta["last_modified"]
-
-        with client.stream("GET", archive_url, headers=req_headers) as resp:
-            if resp.status_code == 304 and data_path.exists():
-                if cached_meta.get("etag"):
-                    token = f"etag:{cached_meta['etag']}"
-                elif cached_meta.get("last_modified"):
-                    token = f"lm:{cached_meta['last_modified']}"
-                else:
-                    token = f"sha256:{cached_meta.get('sha256', '')}"
-                return data_path, meta_path, None, token
-
-            resp.raise_for_status()
-            tmp_path = data_path.with_suffix(f"{suffix}.tmp")
-            hasher = hashlib.sha256()
-            try:
-                with tmp_path.open("wb") as fh:
-                    for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
-                        fh.write(chunk)
-                        hasher.update(chunk)
-                tmp_path.replace(data_path)
-            except Exception:
-                tmp_path.unlink(missing_ok=True)
-                raise
-
-            content_hash = hasher.hexdigest()
-            new_meta = {
-                "url": archive_url,
-                "etag": resp.headers.get("etag", ""),
-                "last_modified": resp.headers.get("last-modified", ""),
-                "sha256": content_hash,
-            }
-            meta_path.write_text(json.dumps(new_meta), encoding="utf-8")
-            token = _response_version_token(resp, content_sha256=content_hash)
-            return data_path, meta_path, None, token
+        self.max_http_workers = max(1, max_http_workers)
 
     def open_stream(
         self,
@@ -386,127 +367,166 @@ class BulkGpkgIndexAdapter(SourceAdapter):
         layer_cfg: LayerSourceConfig,
         previous_etag: str | None = None,
     ) -> FetchStream:
-        """Discover/download archives into disk cache and yield features lazily."""
+        """Discover/download archives into disk cache (or scoped tempdir) and yield lazily."""
         if not layer_cfg.url:
             raise AdapterError(f"BulkGpkgIndexAdapter requires url for {land_code}/{layer}")
 
         auth = resolve_basic_auth(layer_cfg.env_basic_auth) if layer_cfg.env_basic_auth else None
-        headers = _conditional_headers_for_token(previous_etag)
-        with build_http_client(
-            timeout_s=self.timeout_s,
-            user_agent=self.user_agent,
-            auth=auth,
-            transport=self.transport,
-        ) as client:
-            if layer_cfg.url.lower().endswith((".gpkg", ".zip")):
-                suffix = Path(layer_cfg.url.split("?", 1)[0]).suffix.lower() or ".gpkg"
-                if self.cache_dir is not None:
-                    c_path, m_path, _, token = self._fetch_archive_with_cache(
-                        client, layer_cfg.url
+        headers = conditional_headers_for_token(previous_etag)
+        ephemeral_dir: tempfile.TemporaryDirectory[str] | None = None
+        if self.cache_dir is not None:
+            work_cache_dir = self.cache_dir
+        else:
+            ephemeral_dir = tempfile.TemporaryDirectory(prefix="alkis_bulk_")
+            work_cache_dir = Path(ephemeral_dir.name)
+
+        try:
+            with build_http_client(
+                timeout_s=self.timeout_s,
+                user_agent=self.user_agent,
+                auth=auth,
+                transport=self.transport,
+            ) as client:
+                if layer_cfg.url.lower().endswith((".gpkg", ".zip")):
+                    suffix = Path(layer_cfg.url.split("?", 1)[0]).suffix.lower() or ".gpkg"
+                    c_path, m_path, token = download_to_cache(
+                        client,
+                        layer_cfg.url,
+                        cache_dir=work_cache_dir,
+                        extra_headers=headers if self.cache_dir is None else None,
                     )
-                    c_paths = [p for p in (c_path, m_path) if p is not None]
-                    if previous_etag and token == _normalize_version_token(previous_etag):
+                    if c_path is None:
+                        if ephemeral_dir is not None:
+                            ephemeral_dir.cleanup()
+                        return FetchStream(
+                            features=iter(()),
+                            skipped_unchanged=True,
+                            etag_or_hash=normalize_version_token(previous_etag),
+                        )
+                    c_paths = (
+                        [p for p in (c_path, m_path) if p is not None]
+                        if self.cache_dir is not None
+                        else []
+                    )
+                    if previous_etag and token == normalize_version_token(previous_etag):
+                        if ephemeral_dir is not None:
+                            ephemeral_dir.cleanup()
                         return FetchStream(
                             features=iter(()),
                             skipped_unchanged=True,
                             etag_or_hash=token,
                             cached_paths=c_paths,
                         )
-                    entries: list[tuple[Path | None, bytes | None, str]] = [
-                        (c_path, None, suffix)
-                    ]
                     return FetchStream(
                         features=self._iter_entries(
-                            entries, layer=layer, native_crs=state_cfg.native_crs
+                            [(c_path, suffix)],
+                            layer=layer,
+                            native_crs=state_cfg.native_crs,
+                            cleanup_dir=ephemeral_dir,
                         ),
                         etag_or_hash=token,
                         cached_paths=c_paths,
                     )
 
-                resp = client.get(layer_cfg.url, headers=headers)
-                if resp.status_code == 304:
+                urls: list[str] = []
+                seen_index_pages: set[str] = set()
+                next_index_url: str | None = layer_cfg.url
+                while next_index_url and next_index_url not in seen_index_pages:
+                    seen_index_pages.add(next_index_url)
+                    idx_resp = get_with_retry(client, next_index_url)
+                    idx_resp.raise_for_status()
+                    ct = idx_resp.headers.get("content-type", "")
+                    urls.extend(discover_bulk_urls(next_index_url, idx_resp.content, ct))
+                    next_index_url = self._next_stac_page_url(next_index_url, idx_resp.content, ct)
+                urls = list(dict.fromkeys(urls))
+                if not urls:
+                    raise AdapterError(
+                        f"Bulk index at {layer_cfg.url} returned 0 archive URLs "
+                        f"for {land_code}/{layer}"
+                    )
+                if self.max_archives is not None:
+                    urls = urls[: self.max_archives]
+
+                archive_entries: list[tuple[Path, str]] = []
+                archive_tokens: list[str] = []
+                cached_paths: list[Path] = []
+
+                def _dl_one(archive_url: str) -> tuple[str, Path, Path | None, str, str]:
+                    suffix = Path(archive_url.split("?", 1)[0]).suffix.lower() or ".zip"
+                    c_path, m_path, token = download_to_cache(
+                        client, archive_url, cache_dir=work_cache_dir
+                    )
+                    if c_path is None:
+                        raise AdapterError(
+                            f"Unexpected HTTP 304 without cached file for {archive_url}"
+                        )
+                    return archive_url, c_path, m_path, suffix, token
+
+                # Keep injected test MockTransports deterministic; parallelize real HTTP downloads.
+                http_workers = (
+                    1
+                    if self.transport is not None
+                    else min(self.max_http_workers, len(urls))
+                )
+                if http_workers > 1:
+                    with ThreadPoolExecutor(max_workers=http_workers) as pool:
+                        dl_results = list(pool.map(_dl_one, urls))
+                else:
+                    dl_results = [_dl_one(u) for u in urls]
+
+                for archive_url, c_path, m_path, suffix, token in dl_results:
+                    archive_entries.append((c_path, suffix))
+                    archive_tokens.append(f"{archive_url}={token}")
+                    if self.cache_dir is not None:
+                        cached_paths.append(c_path)
+                        if m_path is not None:
+                            cached_paths.append(m_path)
+
+                combined_etag = (
+                    "sha256:"
+                    + hashlib.sha256("\n".join(archive_tokens).encode("utf-8")).hexdigest()
+                )
+                if previous_etag and combined_etag == normalize_version_token(previous_etag):
+                    if ephemeral_dir is not None:
+                        ephemeral_dir.cleanup()
                     return FetchStream(
                         features=iter(()),
                         skipped_unchanged=True,
-                        etag_or_hash=_normalize_version_token(previous_etag),
+                        etag_or_hash=combined_etag,
+                        cached_paths=cached_paths,
                     )
-                resp.raise_for_status()
-                token = _response_version_token(resp)
-                if previous_etag and token == _normalize_version_token(previous_etag):
-                    return FetchStream(
-                        features=iter(()), skipped_unchanged=True, etag_or_hash=token
-                    )
-                entries = [(None, resp.content, suffix)]
+
                 return FetchStream(
                     features=self._iter_entries(
-                        entries, layer=layer, native_crs=state_cfg.native_crs
+                        archive_entries,
+                        layer=layer,
+                        native_crs=state_cfg.native_crs,
+                        cleanup_dir=ephemeral_dir,
                     ),
-                    etag_or_hash=token,
-                )
-
-            urls: list[str] = []
-            seen_index_pages: set[str] = set()
-            next_index_url: str | None = layer_cfg.url
-            while next_index_url and next_index_url not in seen_index_pages:
-                seen_index_pages.add(next_index_url)
-                idx_resp = client.get(next_index_url)
-                idx_resp.raise_for_status()
-                ct = idx_resp.headers.get("content-type", "")
-                urls.extend(discover_bulk_urls(next_index_url, idx_resp.content, ct))
-                next_index_url = self._next_stac_page_url(next_index_url, idx_resp.content, ct)
-            urls = list(dict.fromkeys(urls))
-            if not urls:
-                raise AdapterError(
-                    f"Bulk index at {layer_cfg.url} returned 0 archive URLs for {land_code}/{layer}"
-                )
-            if self.max_archives is not None:
-                urls = urls[: self.max_archives]
-
-            archive_entries: list[tuple[Path | None, bytes | None, str]] = []
-            archive_tokens: list[str] = []
-            cached_paths: list[Path] = []
-            for archive_url in urls:
-                suffix = Path(archive_url.split("?", 1)[0]).suffix.lower() or ".zip"
-                c_path, m_path, c_bytes, token = self._fetch_archive_with_cache(client, archive_url)
-                archive_entries.append((c_path, c_bytes, suffix))
-                archive_tokens.append(f"{archive_url}={token}")
-                if c_path is not None:
-                    cached_paths.append(c_path)
-                if m_path is not None:
-                    cached_paths.append(m_path)
-
-            combined_etag = (
-                "sha256:" + hashlib.sha256("\n".join(archive_tokens).encode("utf-8")).hexdigest()
-            )
-            if previous_etag and combined_etag == _normalize_version_token(previous_etag):
-                return FetchStream(
-                    features=iter(()),
-                    skipped_unchanged=True,
                     etag_or_hash=combined_etag,
                     cached_paths=cached_paths,
                 )
-
-            return FetchStream(
-                features=self._iter_entries(
-                    archive_entries, layer=layer, native_crs=state_cfg.native_crs
-                ),
-                etag_or_hash=combined_etag,
-                cached_paths=cached_paths,
-            )
+        except Exception:
+            if ephemeral_dir is not None:
+                ephemeral_dir.cleanup()
+            raise
 
     def _iter_entries(
         self,
-        archive_entries: list[tuple[Path | None, bytes | None, str]],
+        archive_entries: list[tuple[Path, str]],
         *,
         layer: LayerName,
         native_crs: str,
+        cleanup_dir: tempfile.TemporaryDirectory[str] | None = None,
     ) -> Iterator[RawFeature]:
         emitted = 0
-        for c_path, c_bytes, suffix in archive_entries:
-            remaining = (self.max_features - emitted) if self.max_features is not None else None
-            if remaining is not None and remaining <= 0:
-                return
-            if c_path is not None:
+        try:
+            for c_path, suffix in archive_entries:
+                remaining = (
+                    (self.max_features - emitted) if self.max_features is not None else None
+                )
+                if remaining is not None and remaining <= 0:
+                    return
                 stream = (
                     read_zip_archive(
                         c_path,
@@ -522,48 +542,14 @@ class BulkGpkgIndexAdapter(SourceAdapter):
                         max_features=remaining,
                     )
                 )
-            else:
-                assert c_bytes is not None
-                stream = self._read_downloaded_bytes(
-                    c_bytes,
-                    suffix=suffix,
-                    layer=layer,
-                    default_crs=native_crs,
-                    max_features=remaining,
-                )
-            for feat in stream:
-                yield feat
-                emitted += 1
-                if self.max_features is not None and emitted >= self.max_features:
-                    return
-
-    def fetch_all(
-        self,
-        *,
-        land_code: str,
-        layer: LayerName,
-        state_cfg: StateSourceConfig,
-        layer_cfg: LayerSourceConfig,
-        previous_etag: str | None = None,
-    ) -> FetchBatch:
-        stream = self.open_stream(
-            land_code=land_code,
-            layer=layer,
-            state_cfg=state_cfg,
-            layer_cfg=layer_cfg,
-            previous_etag=previous_etag,
-        )
-        if stream.skipped_unchanged:
-            return FetchBatch(
-                skipped_unchanged=True,
-                etag_or_hash=stream.etag_or_hash,
-                cached_paths=stream.cached_paths,
-            )
-        return FetchBatch(
-            features=list(stream.features),
-            etag_or_hash=stream.etag_or_hash,
-            cached_paths=stream.cached_paths,
-        )
+                for feat in stream:
+                    yield feat
+                    emitted += 1
+                    if self.max_features is not None and emitted >= self.max_features:
+                        return
+        finally:
+            if cleanup_dir is not None:
+                cleanup_dir.cleanup()
 
     @staticmethod
     def _next_stac_page_url(current_url: str, content: bytes, content_type: str) -> str | None:
@@ -582,43 +568,6 @@ class BulkGpkgIndexAdapter(SourceAdapter):
                     return urljoin(current_url, href)
         return None
 
-    def _collect_bounded(self, stream: Iterator[RawFeature]) -> list[RawFeature]:
-        if self.max_features is None:
-            return list(stream)
-        out: list[RawFeature] = []
-        for feat in stream:
-            out.append(feat)
-            if len(out) >= self.max_features:
-                break
-        return out
-
-    @staticmethod
-    def _read_downloaded_bytes(
-        payload: bytes,
-        *,
-        suffix: str,
-        layer: LayerName,
-        default_crs: str,
-        max_features: int | None = None,
-    ) -> Iterator[RawFeature]:
-        with tempfile.TemporaryDirectory(prefix="alkis_dl_") as tmpdir:
-            file_path = Path(tmpdir) / f"dataset{suffix}"
-            file_path.write_bytes(payload)
-            if suffix == ".zip":
-                yield from read_zip_archive(
-                    file_path,
-                    target_layer=layer,
-                    default_crs=default_crs,
-                    max_features=max_features,
-                )
-            else:
-                yield from read_ogr_path(
-                    file_path,
-                    target_layer=layer,
-                    default_crs=default_crs,
-                    max_features=max_features,
-                )
-
     def iter_features(
         self,
         *,
@@ -628,13 +577,15 @@ class BulkGpkgIndexAdapter(SourceAdapter):
         layer_cfg: LayerSourceConfig,
         previous_etag: str | None = None,
     ) -> Iterator[RawFeature]:
-        yield from self.fetch_all(
+        stream = self.open_stream(
             land_code=land_code,
             layer=layer,
             state_cfg=state_cfg,
             layer_cfg=layer_cfg,
             previous_etag=previous_etag,
-        ).features
+        )
+        if not stream.skipped_unchanged:
+            yield from stream.features
 
 
 class BulkShpZipAdapter(BulkGpkgIndexAdapter):
@@ -658,6 +609,7 @@ class AtomStoredQueryAdapter(SourceAdapter):
         *,
         max_archives: int | None = None,
         max_features: int | None = None,
+        max_http_workers: int = 4,
         timeout_s: float = 60.0,
         user_agent: str = "alkis-de-srv/0.1.0",
         transport: httpx.BaseTransport | None = None,
@@ -665,6 +617,7 @@ class AtomStoredQueryAdapter(SourceAdapter):
         super().__init__(timeout_s=timeout_s, user_agent=user_agent, transport=transport)
         self.max_archives = max_archives
         self.max_features = max_features
+        self.max_http_workers = max(1, max_http_workers)
 
     @staticmethod
     def parse_child_feed_links(xml_bytes: bytes) -> list[str]:
@@ -764,37 +717,65 @@ class AtomStoredQueryAdapter(SourceAdapter):
             feed_resp = get_with_retry(client, feed_url)
             feed_resp.raise_for_status()
             child_feeds = self.parse_child_feed_links(feed_resp.content)
+            http_workers = 1 if self.transport is not None else self.max_http_workers
+
             if child_feeds:
                 if self.max_archives is not None:
                     child_feeds = child_feeds[: self.max_archives]
-                query_links: list[str] = []
-                for child_url in child_feeds:
+
+                def _fetch_child_links(child_url: str) -> list[str]:
                     child_resp = get_with_retry(client, child_url)
                     child_resp.raise_for_status()
-                    query_links.extend(
-                        self.parse_atom_links(child_resp.content, layer=layer, strict_layer=True)
+                    return self.parse_atom_links(
+                        child_resp.content, layer=layer, strict_layer=True
                     )
+
+                query_links: list[str] = []
+                if http_workers > 1 and len(child_feeds) > 1:
+                    with ThreadPoolExecutor(
+                        max_workers=min(http_workers, len(child_feeds))
+                    ) as pool:
+                        for sub_links in pool.map(_fetch_child_links, child_feeds):
+                            query_links.extend(sub_links)
+                else:
+                    for child_url in child_feeds:
+                        query_links.extend(_fetch_child_links(child_url))
                 links = list(dict.fromkeys(query_links))
             else:
                 links = self.parse_atom_links(feed_resp.content, layer=layer)
                 if self.max_archives is not None:
                     links = links[: self.max_archives]
 
-            emitted = 0
-            for link in links:
+            def _fetch_slice(link: str) -> list[RawFeature]:
                 resp = get_with_retry(client, link)
                 resp.raise_for_status()
-                page = parse_wfs_response(
+                return parse_wfs_response(
                     resp.content,
                     default_crs=state_cfg.native_crs,
                     feature_type=layer_cfg.feature_type,
                     content_type=resp.headers.get("content-type", ""),
-                )
-                for feat in page.features:
-                    yield feat
-                    emitted += 1
-                    if self.max_features is not None and emitted >= self.max_features:
-                        return
+                ).features
+
+            emitted = 0
+            if http_workers > 1 and len(links) > 1:
+                # Bounded chunked fan-out keeps RAM bounded and respects max_features early exit.
+                chunk_n = http_workers * 4
+                with ThreadPoolExecutor(max_workers=min(http_workers, len(links))) as pool:
+                    for start in range(0, len(links), chunk_n):
+                        batch_links = links[start : start + chunk_n]
+                        for page_features in pool.map(_fetch_slice, batch_links):
+                            for feat in page_features:
+                                yield feat
+                                emitted += 1
+                                if self.max_features is not None and emitted >= self.max_features:
+                                    return
+            else:
+                for link in links:
+                    for feat in _fetch_slice(link):
+                        yield feat
+                        emitted += 1
+                        if self.max_features is not None and emitted >= self.max_features:
+                            return
 
     def probe(self, *, layer_cfg: LayerSourceConfig) -> dict[str, Any]:
         target_url = layer_cfg.derived_from or layer_cfg.url
@@ -828,6 +809,17 @@ class AtomStoredQueryAdapter(SourceAdapter):
 class LocalOgrAdapter(SourceAdapter):
     """BYO licensed/local adapter reading mounted GPKG, SHP, GML, or ZIP files from disk."""
 
+    def __init__(
+        self,
+        *,
+        max_features: int | None = None,
+        timeout_s: float = 60.0,
+        user_agent: str = "alkis-de-srv/0.1.0",
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        super().__init__(timeout_s=timeout_s, user_agent=user_agent, transport=transport)
+        self.max_features = max_features
+
     def iter_features(
         self,
         *,
@@ -851,19 +843,37 @@ class LocalOgrAdapter(SourceAdapter):
             else sorted(
                 p
                 for p in root.rglob("*")
-                if p.is_file() and p.suffix.lower() in (".gpkg", ".shp", ".gml", ".geojson", ".zip")
+                if p.is_file() and p.suffix.lower() in (*_VECTOR_SUFFIXES, ".zip")
             )
         )
         if not files:
             raise AdapterError(f"No supported OGR files found under {root}")
 
+        emitted = 0
         for path in files:
-            if path.suffix.lower() == ".zip":
-                yield from read_zip_archive(
-                    path, target_layer=layer, default_crs=state_cfg.native_crs
+            remaining = (self.max_features - emitted) if self.max_features is not None else None
+            if remaining is not None and remaining <= 0:
+                return
+            stream = (
+                read_zip_archive(
+                    path,
+                    target_layer=layer,
+                    default_crs=state_cfg.native_crs,
+                    max_features=remaining,
                 )
-            else:
-                yield from read_ogr_path(path, target_layer=layer, default_crs=state_cfg.native_crs)
+                if path.suffix.lower() == ".zip"
+                else read_ogr_path(
+                    path,
+                    target_layer=layer,
+                    default_crs=state_cfg.native_crs,
+                    max_features=remaining,
+                )
+            )
+            for feat in stream:
+                yield feat
+                emitted += 1
+                if self.max_features is not None and emitted >= self.max_features:
+                    return
 
     def probe(self, *, layer_cfg: LayerSourceConfig) -> dict[str, Any]:
         path = Path(layer_cfg.url) if layer_cfg.url else None

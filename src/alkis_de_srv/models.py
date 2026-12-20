@@ -68,6 +68,102 @@ class SourceMode(StrEnum):
     UNAVAILABLE = "unavailable"
 
 
+def default_source_mode(capability: CapabilityClass, *, lite_mode: bool = False) -> SourceMode:
+    """Single canonical mapping from layer capability class to runtime serving mode."""
+    if capability == CapabilityClass.OPEN_RASTER_NO_NUMBERS:
+        return SourceMode.RASTER_PROXY
+    if capability == CapabilityClass.UNAVAILABLE:
+        return SourceMode.UNAVAILABLE
+    if lite_mode:
+        return SourceMode.LIVE_UPSTREAM
+    if capability == CapabilityClass.OPEN_VECTOR_DERIVED:
+        return SourceMode.DERIVED_SQL
+    return SourceMode.CENTRAL_POSTGIS
+
+
+# Canonical schema column order and primary-key columns (Single Source of Truth
+# shared by PII allowlists, staging COPY, quality gates, and DDL verification).
+LAYER_COLUMN_ORDER: dict[LayerName, tuple[str, ...]] = {
+    LayerName.FLURSTUECKE: (
+        "land_code",
+        "flstkennz",
+        "land_name",
+        "gemarkung_code",
+        "gemarkung_name",
+        "flur_code",
+        "zaehler",
+        "nenner",
+        "flurstueck_label",
+        "amtliche_flaeche",
+        "gemeinde_code",
+        "gemeinde_name",
+        "lagebezeichnung",
+        "nutzungsart_text",
+        "source_oid",
+        "source_updated_at",
+        "ingested_at",
+        "geom",
+        "label_pt",
+    ),
+    LayerName.GEBAEUDE: (
+        "land_code",
+        "source_oid",
+        "gebaeude_funktion",
+        "nutzung_text",
+        "geschosse",
+        "gemeinde_code",
+        "gemeinde_name",
+        "lagebezeichnung",
+        "source_updated_at",
+        "ingested_at",
+        "geom",
+    ),
+    LayerName.NUTZUNG: (
+        "land_code",
+        "source_oid",
+        "nutzungsart_gruppe",
+        "nutzungsart",
+        "bezeichnung",
+        "name",
+        "source_updated_at",
+        "ingested_at",
+        "geom",
+    ),
+    LayerName.KATASTERBEZIRKE: (
+        "land_code",
+        "bezirk_typ",
+        "schluessel",
+        "name",
+        "gemeinde_code",
+        "gemeinde_name",
+        "source_oid",
+        "source_updated_at",
+        "ingested_at",
+        "geom",
+        "label_pt",
+    ),
+    LayerName.VERWALTUNGSEINHEITEN: (
+        "land_code",
+        "ebene",
+        "schluessel",
+        "name",
+        "source_oid",
+        "source_updated_at",
+        "ingested_at",
+        "geom",
+        "label_pt",
+    ),
+}
+
+LAYER_PK_COLUMNS: dict[LayerName, tuple[str, ...]] = {
+    LayerName.FLURSTUECKE: ("land_code", "flstkennz", "source_oid"),
+    LayerName.GEBAEUDE: ("land_code", "source_oid"),
+    LayerName.NUTZUNG: ("land_code", "source_oid"),
+    LayerName.KATASTERBEZIRKE: ("land_code", "bezirk_typ", "schluessel", "source_oid"),
+    LayerName.VERWALTUNGSEINHEITEN: ("land_code", "ebene", "schluessel", "source_oid"),
+}
+
+
 class DeploymentProfile(StrEnum):
     CENTRAL = "central"
     LITE = "lite"
