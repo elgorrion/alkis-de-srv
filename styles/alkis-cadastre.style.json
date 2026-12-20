@@ -1,0 +1,156 @@
+{
+  "version": 8,
+  "name": "ALKIS Germany Unified Cadastre (Zero-PII)",
+  "metadata": {
+    "alkis-de-srv:license": "Apache-2.0 (style); upstream geodata subject to /v1/attributions"
+  },
+  "sources": {
+    "alkis": {
+      "type": "vector",
+      "tiles": [
+        "{{PUBLIC_BASE_URL}}/tiles/mvt_alkis/{z}/{x}/{y}"
+      ],
+      "minzoom": 4,
+      "maxzoom": 18,
+      "attribution": "GeoBasis-DE / Landesvermessungsverwaltungen (see /v1/attributions)"
+    }
+  },
+  "layers": [
+    {
+      "id": "coverage-bavaria-raster-notice",
+      "type": "fill",
+      "source": "alkis",
+      "source-layer": "coverage_status",
+      "minzoom": 4,
+      "maxzoom": 13,
+      "filter": ["==", ["get", "flurstuecke_capability"], "open_raster_no_numbers"],
+      "paint": {
+        "fill-color": "#f59e0b",
+        "fill-opacity": 0.12
+      }
+    },
+    {
+      "id": "nutzung-fill",
+      "type": "fill",
+      "source": "alkis",
+      "source-layer": "nutzung",
+      "minzoom": 10,
+      "paint": {
+        "fill-color": [
+          "match",
+          ["get", "nutzungsart_gruppe"],
+          "Siedlung", "#f3ece4",
+          "Verkehr", "#e9e6e0",
+          "Vegetation", "#e7f1df",
+          "Gewässer", "#d6eaf8",
+          "#f5f5f2"
+        ],
+        "fill-opacity": 0.55
+      }
+    },
+    {
+      "id": "verwaltungseinheiten-line",
+      "type": "line",
+      "source": "alkis",
+      "source-layer": "verwaltungseinheiten",
+      "minzoom": 5,
+      "paint": {
+        "line-color": [
+          "match",
+          ["get", "ebene"],
+          "land", "#4c1d95",
+          "kreis", "#6d28d9",
+          "#8b5cf6"
+        ],
+        "line-width": [
+          "match",
+          ["get", "ebene"],
+          "land", 1.8,
+          "kreis", 1.1,
+          0.7
+        ],
+        "line-dasharray": [4, 2]
+      }
+    },
+    {
+      "id": "katasterbezirke-line",
+      "type": "line",
+      "source": "alkis",
+      "source-layer": "katasterbezirke",
+      "minzoom": 9,
+      "paint": {
+        "line-color": "#0f766e",
+        "line-width": [
+          "match",
+          ["get", "bezirk_typ"],
+          "gemarkung", 1.2,
+          0.75
+        ],
+        "line-dasharray": [3, 2]
+      }
+    },
+    {
+      "id": "gebaeude-fill",
+      "type": "fill",
+      "source": "alkis",
+      "source-layer": "gebaeude",
+      "minzoom": 13,
+      "paint": {
+        "fill-color": "#d4d4d8",
+        "fill-opacity": 0.78
+      }
+    },
+    {
+      "id": "gebaeude-outline",
+      "type": "line",
+      "source": "alkis",
+      "source-layer": "gebaeude",
+      "minzoom": 13,
+      "paint": {
+        "line-color": "#71717a",
+        "line-width": 0.65
+      }
+    },
+    {
+      "id": "flurstuecke-outline",
+      "type": "line",
+      "source": "alkis",
+      "source-layer": "flurstuecke",
+      "minzoom": 13,
+      "paint": {
+        "line-color": "#18181b",
+        "line-width": [
+          "interpolate",
+          ["linear"],
+          ["zoom"],
+          13, 0.35,
+          15, 0.75,
+          17, 1.1
+        ]
+      }
+    },
+    {
+      "id": "flurstuecke-labels",
+      "type": "symbol",
+      "source": "alkis",
+      "source-layer": "flurstuecke_labels",
+      "minzoom": 15,
+      "layout": {
+        "text-field": ["get", "flurstueck_label"],
+        "text-size": [
+          "interpolate",
+          ["linear"],
+          ["zoom"],
+          15, 9,
+          17, 11.5
+        ],
+        "text-allow-overlap": false
+      },
+      "paint": {
+        "text-color": "#111827",
+        "text-halo-color": "#ffffff",
+        "text-halo-width": 1.4
+      }
+    }
+  ]
+}

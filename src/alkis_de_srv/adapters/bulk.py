@@ -1,0 +1,355 @@
+"""Bulk & file-based adapters: BulkGpkgIndex, BulkShpZip, AtomStoredQuery, LocalOgr."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin
+
+import pyogrio
+from shapely import from_wkb
+
+from alkis_de_srv.adapters.base import (
+    AdapterError,
+    FetchBatch,
+    SourceAdapter,
+    build_http_client,
+    resolve_basic_auth,
+)
+from alkis_de_srv.adapters.wfs import parse_wfs_response
+from alkis_de_srv.config import LayerSourceConfig, StateSourceConfig
+from alkis_de_srv.models import LayerName, RawFeature
+
+_HREF_ZIP_RE = re.compile(r'href=["\']([^"\']+\.zip)["\']', re.IGNORECASE)
+_KML_ZIP_RE = re.compile(r"https?://[^\s<>\"']+\.zip", re.IGNORECASE)
+
+_LAYER_MATCH_HINTS: dict[LayerName, tuple[str, ...]] = {
+    LayerName.FLURSTUECKE: ("flurst", "parcel"),
+    LayerName.GEBAEUDE: ("gebaeud", "bauwerk", "hausumr", "hu_"),
+    LayerName.NUTZUNG: ("nutzung", "tn_", "tatsaech"),
+    LayerName.KATASTERBEZIRKE: ("kataster", "gemarkung", "flur"),
+    LayerName.VERWALTUNGSEINHEITEN: ("verwaltung", "gemeinde", "kreis", "vg250"),
+}
+
+
+def _select_ogr_layers(path: Path, target_layer: LayerName) -> list[str]:
+    available = [str(row[0]) for row in pyogrio.list_layers(path)]
+    if len(available) <= 1:
+        return available
+    hints = _LAYER_MATCH_HINTS[target_layer]
+    matched = [name for name in available if any(h in name.lower() for h in hints)]
+    return matched if matched else available
+
+
+def read_ogr_path(
+    path: Path,
+    *,
+    target_layer: LayerName,
+    default_crs: str = "EPSG:25832",
+    layer_names: list[str] | None = None,
+) -> Iterator[RawFeature]:
+    """Stream features from a local GPKG/SHP/GML/GeoJSON file via pyogrio."""
+    chosen = layer_names or _select_ogr_layers(path, target_layer)
+    for ogr_layer in chosen:
+        meta, fids, geometry_wkb, field_data = pyogrio.raw.read(str(path), layer=ogr_layer)
+        crs_str = meta.get("crs") or default_crs
+        fields: list[str] = list(meta.get("fields", []))
+        count = len(geometry_wkb)
+        for idx in range(count):
+            wkb_bytes = geometry_wkb[idx]
+            if wkb_bytes is None:
+                continue
+            geom = from_wkb(wkb_bytes)
+            props: dict[str, Any] = {}
+            for col_idx, col_name in enumerate(fields):
+                val = field_data[col_idx][idx]
+                if hasattr(val, "item"):
+                    val = val.item()
+                props[col_name] = val
+            fid = str(fids[idx]) if fids is not None and len(fids) > idx else None
+            yield RawFeature(
+                properties=props,
+                geometry=geom,
+                source_crs=str(crs_str),
+                feature_type=ogr_layer,
+                source_oid_hint=fid,
+            )
+
+
+def read_zip_archive(
+    zip_path: Path,
+    *,
+    target_layer: LayerName,
+    default_crs: str = "EPSG:25832",
+) -> Iterator[RawFeature]:
+    """Extract supported vector datasets (.gpkg, .shp, .gml) from a ZIP archive and stream them."""
+    with tempfile.TemporaryDirectory(prefix="alkis_zip_") as tmpdir:
+        tmp = Path(tmpdir)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(tmp)
+        candidates = sorted(
+            p
+            for p in tmp.rglob("*")
+            if p.is_file() and p.suffix.lower() in (".gpkg", ".shp", ".gml", ".geojson")
+        )
+        for candidate in candidates:
+            yield from read_ogr_path(candidate, target_layer=target_layer, default_crs=default_crs)
+
+
+def discover_bulk_urls(
+    index_url: str,
+    content: bytes,
+    content_type: str = "",
+) -> list[str]:
+    """Extract downloadable GPKG/SHP/ZIP URLs from NRW JSON index, NI STAC JSON, KML, or HTML."""
+    lower_ct = content_type.lower()
+    lower_url = index_url.lower()
+    if lower_url.endswith((".gpkg", ".zip")):
+        return [index_url]
+
+    text = content.decode("utf-8", errors="replace")
+    if "json" in lower_ct or text.lstrip().startswith("{"):
+        import json
+
+        data = json.loads(text)
+        urls: list[str] = []
+        # STAC FeatureCollection (Niedersachsen)
+        if isinstance(data, dict) and "features" in data:
+            for feat in data.get("features", []):
+                assets = feat.get("assets") or {}
+                for asset in assets.values():
+                    href = asset.get("href")
+                    if isinstance(href, str) and href.lower().endswith((".zip", ".gpkg")):
+                        urls.append(urljoin(index_url, href))
+        # NRW index.json: datasets -> files -> name
+        elif isinstance(data, dict) and "datasets" in data:
+            for ds in data.get("datasets", []):
+                for fobj in ds.get("files", []):
+                    name = fobj.get("name")
+                    if isinstance(name, str) and name.lower().endswith((".zip", ".gpkg")):
+                        urls.append(urljoin(index_url, name))
+        return list(dict.fromkeys(urls))
+
+    # KML (Bavaria Hausumringe 091..097)
+    if "kml" in lower_ct or "kml" in lower_url or "<kml" in text.lower():
+        return list(dict.fromkeys(_KML_ZIP_RE.findall(text)))
+
+    # HTML directory listing (Brandenburg)
+    hrefs = _HREF_ZIP_RE.findall(text)
+    return list(dict.fromkeys(urljoin(index_url, h) for h in hrefs))
+
+
+class BulkGpkgIndexAdapter(SourceAdapter):
+    """Streams GPKG or GPKG-in-ZIP archives from JSON index, STAC API, or direct URL."""
+
+    def fetch_all(
+        self,
+        *,
+        land_code: str,
+        layer: LayerName,
+        state_cfg: StateSourceConfig,
+        layer_cfg: LayerSourceConfig,
+        previous_etag: str | None = None,
+    ) -> FetchBatch:
+        if not layer_cfg.url:
+            raise AdapterError(f"BulkGpkgIndexAdapter requires url for {land_code}/{layer}")
+
+        auth = resolve_basic_auth(layer_cfg.env_basic_auth) if layer_cfg.env_basic_auth else None
+        headers = {"If-None-Match": previous_etag} if previous_etag else {}
+        with build_http_client(
+            timeout_s=self.timeout_s,
+            user_agent=self.user_agent,
+            auth=auth,
+            transport=self.transport,
+        ) as client:
+            if layer_cfg.url.lower().endswith((".gpkg", ".zip")):
+                resp = client.get(layer_cfg.url, headers=headers)
+                if resp.status_code == 304:
+                    return FetchBatch(skipped_unchanged=True, etag_or_hash=previous_etag)
+                resp.raise_for_status()
+                etag = resp.headers.get("etag") or hashlib.sha256(resp.content[:4096]).hexdigest()
+                features = list(
+                    self._read_downloaded_bytes(
+                        resp.content,
+                        suffix=Path(layer_cfg.url.split("?", 1)[0]).suffix.lower() or ".gpkg",
+                        layer=layer,
+                        default_crs=state_cfg.native_crs,
+                    )
+                )
+                return FetchBatch(features=features, etag_or_hash=etag)
+
+            idx_resp = client.get(layer_cfg.url, headers=headers)
+            if idx_resp.status_code == 304:
+                return FetchBatch(skipped_unchanged=True, etag_or_hash=previous_etag)
+            idx_resp.raise_for_status()
+            etag = idx_resp.headers.get("etag") or hashlib.sha256(idx_resp.content).hexdigest()
+            if previous_etag and etag == previous_etag:
+                return FetchBatch(skipped_unchanged=True, etag_or_hash=etag)
+
+            urls = discover_bulk_urls(
+                layer_cfg.url, idx_resp.content, idx_resp.headers.get("content-type", "")
+            )
+            features = []
+            for archive_url in urls:
+                dl = client.get(archive_url)
+                dl.raise_for_status()
+                suffix = Path(archive_url.split("?", 1)[0]).suffix.lower() or ".zip"
+                features.extend(
+                    self._read_downloaded_bytes(
+                        dl.content, suffix=suffix, layer=layer, default_crs=state_cfg.native_crs
+                    )
+                )
+            return FetchBatch(features=features, etag_or_hash=etag)
+
+    @staticmethod
+    def _read_downloaded_bytes(
+        payload: bytes,
+        *,
+        suffix: str,
+        layer: LayerName,
+        default_crs: str,
+    ) -> Iterator[RawFeature]:
+        with tempfile.TemporaryDirectory(prefix="alkis_dl_") as tmpdir:
+            file_path = Path(tmpdir) / f"dataset{suffix}"
+            file_path.write_bytes(payload)
+            if suffix == ".zip":
+                yield from read_zip_archive(file_path, target_layer=layer, default_crs=default_crs)
+            else:
+                yield from read_ogr_path(file_path, target_layer=layer, default_crs=default_crs)
+
+    def iter_features(
+        self,
+        *,
+        land_code: str,
+        layer: LayerName,
+        state_cfg: StateSourceConfig,
+        layer_cfg: LayerSourceConfig,
+        previous_etag: str | None = None,
+    ) -> Iterator[RawFeature]:
+        yield from self.fetch_all(
+            land_code=land_code,
+            layer=layer,
+            state_cfg=state_cfg,
+            layer_cfg=layer_cfg,
+            previous_etag=previous_etag,
+        ).features
+
+
+class BulkShpZipAdapter(BulkGpkgIndexAdapter):
+    """Streams Shapefile ZIPs from directory listings, Bavaria KML index, or direct ZIP URL."""
+
+
+class AtomStoredQueryAdapter(SourceAdapter):
+    """Parses OGC Predefined ATOM feed (Schleswig-Holstein) and fetches municipality WFS slices."""
+
+    @staticmethod
+    def parse_atom_links(xml_bytes: bytes) -> list[str]:
+        root = ET.fromstring(xml_bytes)
+        links: list[str] = []
+        for elem in root.iter():
+            tag = elem.tag.split("}", 1)[-1].lower()
+            if tag == "link":
+                href = elem.attrib.get("href")
+                rel = elem.attrib.get("rel", "alternate").lower()
+                if (
+                    href
+                    and rel in ("alternate", "section", "enclosure")
+                    and "getfeature" in href.lower()
+                ):
+                    links.append(href)
+        if not links:
+            for elem in root.iter():
+                tag = elem.tag.split("}", 1)[-1].lower()
+                if tag == "link" and elem.attrib.get("href"):
+                    href = elem.attrib["href"]
+                    if href.startswith("http") and not href.endswith(".xml"):
+                        links.append(href)
+        return list(dict.fromkeys(links))
+
+    def iter_features(
+        self,
+        *,
+        land_code: str,
+        layer: LayerName,
+        state_cfg: StateSourceConfig,
+        layer_cfg: LayerSourceConfig,
+        previous_etag: str | None = None,
+    ) -> Iterator[RawFeature]:
+        feed_url = layer_cfg.derived_from or layer_cfg.url
+        if not feed_url:
+            raise AdapterError(
+                f"AtomStoredQueryAdapter requires derived_from or url for {land_code}/{layer}"
+            )
+
+        auth = resolve_basic_auth(layer_cfg.env_basic_auth) if layer_cfg.env_basic_auth else None
+        with build_http_client(
+            timeout_s=self.timeout_s,
+            user_agent=self.user_agent,
+            auth=auth,
+            transport=self.transport,
+        ) as client:
+            feed_resp = client.get(feed_url)
+            feed_resp.raise_for_status()
+            links = self.parse_atom_links(feed_resp.content)
+            for link in links:
+                resp = client.get(link)
+                resp.raise_for_status()
+                page = parse_wfs_response(
+                    resp.content,
+                    default_crs=state_cfg.native_crs,
+                    feature_type=layer_cfg.feature_type,
+                    content_type=resp.headers.get("content-type", ""),
+                )
+                yield from page.features
+
+
+class LocalOgrAdapter(SourceAdapter):
+    """BYO licensed/local adapter reading mounted GPKG, SHP, GML, or ZIP files from disk."""
+
+    def iter_features(
+        self,
+        *,
+        land_code: str,
+        layer: LayerName,
+        state_cfg: StateSourceConfig,
+        layer_cfg: LayerSourceConfig,
+        previous_etag: str | None = None,
+    ) -> Iterator[RawFeature]:
+        if not layer_cfg.url:
+            raise AdapterError(
+                f"LocalOgrAdapter requires filesystem path in url for {land_code}/{layer}"
+            )
+        root = Path(layer_cfg.url)
+        if not root.exists():
+            raise AdapterError(f"LocalOgrAdapter path does not exist: {root}")
+
+        files = (
+            [root]
+            if root.is_file()
+            else sorted(
+                p
+                for p in root.rglob("*")
+                if p.is_file() and p.suffix.lower() in (".gpkg", ".shp", ".gml", ".geojson", ".zip")
+            )
+        )
+        if not files:
+            raise AdapterError(f"No supported OGR files found under {root}")
+
+        for path in files:
+            if path.suffix.lower() == ".zip":
+                yield from read_zip_archive(
+                    path, target_layer=layer, default_crs=state_cfg.native_crs
+                )
+            else:
+                yield from read_ogr_path(path, target_layer=layer, default_crs=state_cfg.native_crs)
+
+    def probe(self, *, layer_cfg: LayerSourceConfig) -> dict[str, Any]:
+        path = Path(layer_cfg.url) if layer_cfg.url else None
+        ok = bool(path and path.exists())
+        return {"ok": ok, "path": str(path) if path else None}

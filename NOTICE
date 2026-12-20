@@ -1,0 +1,16 @@
+alkis-de-srv
+Copyright 2026 ElGorrion
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Data Attribution Notice
+-----------------------
+This repository contains software, configuration, schemas, styles, and synthetic
+test fixtures only. It does not bundle or redistribute official German cadastral
+or administrative geodata.
+
+When operated against official state and federal geodata endpoints, downstream
+outputs remain subject to the respective upstream licenses (such as dl-de/by-2-0,
+dl-de/zero-2-0, CC BY 4.0, or state-specific terms) and required attribution
+notices (Quellenvermerk) recorded in config/sources.yaml and exposed via
+/v1/attributions.

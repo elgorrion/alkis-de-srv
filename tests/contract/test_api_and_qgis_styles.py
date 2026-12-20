@@ -1,0 +1,154 @@
+"""Offline contract tests for FastAPI /v1/*, lite bbox-guard, MapLibre JSON, and QGIS .qlr/.qml."""
+
+from __future__ import annotations
+
+import json
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from alkis_de_srv.api import create_app
+from alkis_de_srv.config import AppSettings, load_sources_registry
+from alkis_de_srv.models import DeploymentProfile
+
+pytestmark = pytest.mark.contract
+
+
+def test_central_qgis_qlr_style_and_qml_xml_are_valid() -> None:
+    settings = AppSettings(
+        alkis_profile=DeploymentProfile.CENTRAL,
+        public_base_url="https://alkis.example.org/cadastre",
+        styles_dir=Path("styles"),
+    )
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    client = TestClient(create_app(settings=settings, registry=registry))
+
+    # 1. QLR in central profile must expose MVT, OAPIF, and Bavaria raster with exact base URL
+    qlr_resp = client.get("/v1/qgis/alkis-de.qlr")
+    assert qlr_resp.status_code == 200
+    root = ET.fromstring(qlr_resp.content)
+    assert root.tag == "qlr"
+    qlr_text = qlr_resp.text
+    assert "https://alkis.example.org/cadastre/tiles/mvt_alkis/" in qlr_text
+    assert "https://alkis.example.org/cadastre/ogc" in qlr_text
+    assert "https://alkis.example.org/cadastre/raster/wmts/1.0.0/WMTSCapabilities.xml" in qlr_text
+
+    # 2. MapLibre GL style JSON must substitute base URL and define all 7 layers
+    style_resp = client.get("/v1/styles/alkis-cadastre.style.json")
+    assert style_resp.status_code == 200
+    style = style_resp.json()
+    assert style["version"] == 8
+    assert style["sources"]["alkis"]["tiles"] == [
+        "https://alkis.example.org/cadastre/tiles/mvt_alkis/{z}/{x}/{y}"
+    ]
+    source_layers = {layer["source-layer"] for layer in style["layers"]}
+    assert {
+        "flurstuecke",
+        "flurstuecke_labels",
+        "gebaeude",
+        "nutzung",
+        "katasterbezirke",
+        "verwaltungseinheiten",
+        "coverage_status",
+    }.issubset(source_layers)
+
+    # 3. QML files parse as valid XML
+    for name in ("flurstuecke", "coverage_status"):
+        qml_resp = client.get(f"/v1/styles/{name}.qml")
+        assert qml_resp.status_code == 200
+        qml_root = ET.fromstring(qml_resp.content)
+        assert qml_root.tag == "qgis"
+
+
+def test_lite_profile_qlr_coverage_attributions_and_live_bbox_guard() -> None:
+    def mock_wfs(_request: httpx.Request) -> httpx.Response:
+        body = json.dumps(
+            {
+                "type": "FeatureCollection",
+                "numberReturned": 1,
+                "features": [
+                    {
+                        "type": "Feature",
+                        "id": "DENW_LIVE_1",
+                        "properties": {
+                            "flstkennz": "051234001000010000__",
+                            "flstnrzae": "1",
+                            "flaeche": 500.0,
+                            "oid": "DENW_LIVE_1",
+                        },
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [
+                                [
+                                    [360000, 5650000],
+                                    [360025, 5650000],
+                                    [360025, 5650020],
+                                    [360000, 5650020],
+                                    [360000, 5650000],
+                                ]
+                            ],
+                        },
+                    }
+                ],
+            }
+        )
+        return httpx.Response(200, text=body, headers={"content-type": "application/geo+json"})
+
+    settings = AppSettings(
+        alkis_profile=DeploymentProfile.LITE,
+        public_base_url="http://localhost:8080",
+        styles_dir=Path("styles"),
+        live_proxy_max_bbox_km2=25.0,
+    )
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    client = TestClient(
+        create_app(
+            settings=settings,
+            registry=registry,
+            live_transport=httpx.MockTransport(mock_wfs),
+        )
+    )
+
+    # QLR in lite profile MUST NOT emit broken /tiles or /ogc URLs
+    qlr = client.get("/v1/qgis/alkis-de.qlr")
+    assert qlr.status_code == 200
+    ET.fromstring(qlr.content)
+    assert "/tiles/" not in qlr.text
+    assert "/ogc" not in qlr.text
+    assert "/raster/wmts/1.0.0/WMTSCapabilities.xml" in qlr.text
+
+    # Coverage matrix reports honest Bavaria raster fallback and live_upstream mode
+    cov = client.get("/v1/coverage").json()
+    assert cov["profile"] == "lite"
+    assert len(cov["states"]) == 16
+    by_state = next(s for s in cov["states"] if s["land_code"] == "09")
+    assert by_state["layers"]["flurstuecke"]["capability_class"] == "open_raster_no_numbers"
+    assert by_state["layers"]["flurstuecke"]["source_mode"] == "raster_proxy"
+    assert by_state["layers"]["gebaeude"]["capability_class"] == "open_vector_full"
+
+    # Attributions for a Bavaria bbox returns Bavaria CC BY 4.0 notice
+    attr = client.get("/v1/attributions?bbox=690000,5335000,691000,5336000").json()
+    codes = [a["land_code"] for a in attr["attributions"]]
+    assert "09" in codes
+    assert "Bayerische Vermessungsverwaltung" in attr["combined_notice"]
+
+    # Oversized bbox (> 25 km^2) is rejected with HTTP 400
+    too_big = client.get(
+        "/v1/live/features/flurstuecke?bbox=350000,5640000,370000,5660000&land_code=05"
+    )
+    assert too_big.status_code == 400
+    assert "exceeds live proxy cap" in too_big.json()["detail"]
+
+    # Bounded small bbox succeeds and tags source_mode=live_upstream
+    ok_resp = client.get(
+        "/v1/live/features/flurstuecke?bbox=360000,5650000,360500,5650500&land_code=05"
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.headers["x-alkis-source-mode"] == "live_upstream"
+    fc = ok_resp.json()
+    assert fc["source_mode"] == "live_upstream"
+    assert fc["numberReturned"] == 1
+    assert fc["features"][0]["properties"]["flstkennz"] == "051234001000010000__"

@@ -1,0 +1,20 @@
+# Operator-specific overrides & BYO licensed credentials/extracts
+config/sources.local.yaml
+.env
+data/
+
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Docker / runtime caches
+mapproxy_cache/
+*.log
+.DS_Store

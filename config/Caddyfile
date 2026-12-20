@@ -1,0 +1,30 @@
+# Caddy 2.11.9-alpine single-origin edge gateway for alkis-de-srv (central profile).
+# Routes /tiles -> Martin, /ogc -> pygeoapi, /raster -> MapProxy, /v1 -> FastAPI.
+
+:80 {
+	encode zstd gzip
+
+	handle /tiles* {
+		header Cache-Control "public, max-age=300"
+		reverse_proxy martin:3000
+	}
+
+	handle_path /ogc* {
+		reverse_proxy pygeoapi:80
+	}
+
+	handle_path /raster* {
+		header Cache-Control "public, max-age=3600"
+		reverse_proxy mapproxy:8080 {
+			header_up X-Script-Name /raster
+		}
+	}
+
+	handle /v1* {
+		reverse_proxy api:8000
+	}
+
+	handle {
+		reverse_proxy api:8000
+	}
+}

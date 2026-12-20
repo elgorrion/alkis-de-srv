@@ -1,0 +1,197 @@
+# alkis-de-srv Docker Compose stack
+# Profiles:
+#   central (default): db + martin + pygeoapi + mapproxy + api + gateway
+#   lite (zero-DB):    mapproxy + api-lite + gateway-lite
+#
+# Examples:
+#   docker compose --profile central up -d --build
+#   docker compose --profile lite up -d --build
+
+services:
+  db:
+    image: postgis/postgis:19-3.7-alpine
+    profiles: ["central", "ingest"]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-alkis}
+      POSTGRES_USER: ${POSTGRES_USER:-alkis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-alkis_change_me}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-alkis} -d ${POSTGRES_DB:-alkis}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    restart: unless-stopped
+
+  martin:
+    image: ghcr.io/maplibre/martin:2.1.0
+    profiles: ["central"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-alkis}:${POSTGRES_PASSWORD:-alkis_change_me}@db:5432/${POSTGRES_DB:-alkis}
+    volumes:
+      - ./config/martin.yaml:/config/martin.yaml:ro
+    command: ["--config", "/config/martin.yaml", "--no-tui"]
+    healthcheck:
+      test: ["CMD", "martin", "health", "--url", "http://127.0.0.1:3000/tiles/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  pygeoapi:
+    image: geopython/pygeoapi:0.25.0
+    profiles: ["central"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PYGEOAPI_CONFIG: /pygeoapi/alkis.config.yml
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
+      POSTGRES_HOST: db
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-alkis}
+      POSTGRES_USER: ${POSTGRES_USER:-alkis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-alkis_change_me}
+    volumes:
+      - ./config/pygeoapi.yaml:/pygeoapi/alkis.config.yml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:80/\")'"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+    restart: unless-stopped
+
+  mapproxy:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.mapproxy
+    profiles: ["central", "lite"]
+    volumes:
+      - mapproxy_cache:/cache
+      - ./data/vg250:/data/vg250
+      - ./config/mapproxy.yaml:/mapproxy/mapproxy.yaml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/wmts/1.0.0/WMTSCapabilities.xml >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    profiles: ["central"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ALKIS_PROFILE: central
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
+      ENABLED_STATES: ${ENABLED_STATES:-all}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-alkis}:${POSTGRES_PASSWORD:-alkis_change_me}@db:5432/${POSTGRES_DB:-alkis}
+    volumes:
+      - ./config:/app/config:ro
+      - ./styles:/app/styles:ro
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8000/v1/health\")'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  gateway:
+    image: caddy:2.11.9-alpine
+    profiles: ["central"]
+    depends_on:
+      api:
+        condition: service_healthy
+      martin:
+        condition: service_healthy
+      pygeoapi:
+        condition: service_healthy
+      mapproxy:
+        condition: service_healthy
+    ports:
+      - "${GATEWAY_PORT:-8080}:80"
+    volumes:
+      - ./config/Caddyfile:/etc/caddy/Caddyfile:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/v1/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # Zero-DB lite profile services
+  api-lite:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    profiles: ["lite"]
+    environment:
+      ALKIS_PROFILE: lite
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
+      ENABLED_STATES: ${ENABLED_STATES:-all}
+    volumes:
+      - ./config:/app/config:ro
+      - ./styles:/app/styles:ro
+    networks:
+      default:
+        aliases:
+          - api
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8000/v1/health\")'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  gateway-lite:
+    image: caddy:2.11.9-alpine
+    profiles: ["lite"]
+    depends_on:
+      api-lite:
+        condition: service_healthy
+      mapproxy:
+        condition: service_healthy
+    ports:
+      - "${GATEWAY_PORT:-8080}:80"
+    volumes:
+      - ./config/Caddyfile.lite:/etc/caddy/Caddyfile:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/v1/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # On-demand CLI ingestor service: docker compose --profile ingest run --rm ingestor run --state 05
+  ingestor:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.ingestor
+    profiles: ["ingest"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-alkis}:${POSTGRES_PASSWORD:-alkis_change_me}@db:5432/${POSTGRES_DB:-alkis}
+      ENABLED_STATES: ${ENABLED_STATES:-all}
+      ALKIS_BY_WFS_USER: ${ALKIS_BY_WFS_USER:-}
+      ALKIS_BY_WFS_PASS: ${ALKIS_BY_WFS_PASS:-}
+    volumes:
+      - ./config:/app/config:ro
+      - ./sql:/app/sql:ro
+      - ./data:/data
+
+volumes:
+  pgdata:
+  mapproxy_cache:

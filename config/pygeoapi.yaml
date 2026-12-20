@@ -1,0 +1,217 @@
+# pygeoapi 0.25.0 configuration — OGC API - Features Part 1 & Part 2 (CRS by Reference).
+# Canonical storage CRS is EPSG:25832; advertises CRS84, EPSG:25832, and EPSG:25833.
+
+server:
+  bind:
+    host: 0.0.0.0
+    port: 80
+  url: ${PUBLIC_BASE_URL:-http://localhost:8080}/ogc
+  mimetype: application/json; charset=UTF-8
+  encoding: utf-8
+  gzip: true
+  languages:
+    - en-US
+    - de-DE
+  cors: true
+  pretty_print: false
+  limits:
+    default_items: 100
+    max_items: 2000
+  map:
+    url: https://tile.openstreetmap.org/{z}/{x}/{y}.png
+    attribution: '&copy; OpenStreetMap contributors'
+
+logging:
+  level: INFO
+
+metadata:
+  identification:
+    title: alkis-de-srv OGC API - Features
+    description: Germany-wide, schema-normalized, Zero-PII ALKIS cadastral vector features (EPSG:25832).
+    keywords:
+      - ALKIS
+      - Cadastre
+      - Germany
+      - Flurstuecke
+      - QGIS
+    keywords_type: theme
+    terms_of_service: https://github.com/ElGorrion/alkis-de-srv
+    url: ${PUBLIC_BASE_URL:-http://localhost:8080}
+  license:
+    name: Apache-2.0 (service); upstream geodata licenses per /v1/attributions
+    url: ${PUBLIC_BASE_URL:-http://localhost:8080}/v1/attributions
+  provider:
+    name: alkis-de-srv
+    url: ${PUBLIC_BASE_URL:-http://localhost:8080}
+  contact:
+    name: Operator
+    email: ""
+
+resources:
+  flurstuecke:
+    type: collection
+    title: Flurstücke (Cadastral Parcels — Zero-PII)
+    description: Normalized German cadastral parcels in EPSG:25832 without owner data. Bavaria served via /raster fallback unless BYO licensed source configured.
+    keywords: [flurstuecke, parcels, alkis]
+    extents:
+      spatial:
+        bbox: [5.5, 47.2, 15.2, 55.1]
+        crs: http://www.opengis.net/def/crs/OGC/1.3/CRS84
+    providers:
+      - type: feature
+        name: PostgreSQL
+        data:
+          host: ${POSTGRES_HOST:-db}
+          port: ${POSTGRES_PORT:-5432}
+          dbname: ${POSTGRES_DB:-alkis}
+          user: ${POSTGRES_USER:-alkis}
+          password: ${POSTGRES_PASSWORD:-alkis_change_me}
+          search_path: [public, meta]
+        id_field: fid
+        table: v_flurstuecke
+        geom_field: geom
+        storage_crs: http://www.opengis.net/def/crs/EPSG/0/25832
+        crs:
+          - http://www.opengis.net/def/crs/OGC/1.3/CRS84
+          - http://www.opengis.net/def/crs/EPSG/0/25832
+          - http://www.opengis.net/def/crs/EPSG/0/25833
+
+  gebaeude:
+    type: collection
+    title: Gebäude (Building Footprints)
+    description: Normalized ALKIS building footprints across all 16 federal states (EPSG:25832).
+    keywords: [gebaeude, buildings, hausumringe, alkis]
+    extents:
+      spatial:
+        bbox: [5.5, 47.2, 15.2, 55.1]
+        crs: http://www.opengis.net/def/crs/OGC/1.3/CRS84
+    providers:
+      - type: feature
+        name: PostgreSQL
+        data:
+          host: ${POSTGRES_HOST:-db}
+          port: ${POSTGRES_PORT:-5432}
+          dbname: ${POSTGRES_DB:-alkis}
+          user: ${POSTGRES_USER:-alkis}
+          password: ${POSTGRES_PASSWORD:-alkis_change_me}
+          search_path: [public, meta]
+        id_field: fid
+        table: v_gebaeude
+        geom_field: geom
+        storage_crs: http://www.opengis.net/def/crs/EPSG/0/25832
+        crs:
+          - http://www.opengis.net/def/crs/OGC/1.3/CRS84
+          - http://www.opengis.net/def/crs/EPSG/0/25832
+          - http://www.opengis.net/def/crs/EPSG/0/25833
+
+  nutzung:
+    type: collection
+    title: Tatsächliche Nutzung (Actual Land Use)
+    description: Normalized ALKIS land-use polygons across all 16 federal states (EPSG:25832).
+    keywords: [nutzung, land-use, alkis]
+    extents:
+      spatial:
+        bbox: [5.5, 47.2, 15.2, 55.1]
+        crs: http://www.opengis.net/def/crs/OGC/1.3/CRS84
+    providers:
+      - type: feature
+        name: PostgreSQL
+        data:
+          host: ${POSTGRES_HOST:-db}
+          port: ${POSTGRES_PORT:-5432}
+          dbname: ${POSTGRES_DB:-alkis}
+          user: ${POSTGRES_USER:-alkis}
+          password: ${POSTGRES_PASSWORD:-alkis_change_me}
+          search_path: [public, meta]
+        id_field: fid
+        table: v_nutzung
+        geom_field: geom
+        storage_crs: http://www.opengis.net/def/crs/EPSG/0/25832
+        crs:
+          - http://www.opengis.net/def/crs/OGC/1.3/CRS84
+          - http://www.opengis.net/def/crs/EPSG/0/25832
+          - http://www.opengis.net/def/crs/EPSG/0/25833
+
+  katasterbezirke:
+    type: collection
+    title: Katasterbezirke (Gemarkungen & Fluren)
+    description: Normalized cadastral district boundaries (EPSG:25832).
+    keywords: [katasterbezirke, gemarkung, flur, alkis]
+    extents:
+      spatial:
+        bbox: [5.5, 47.2, 15.2, 55.1]
+        crs: http://www.opengis.net/def/crs/OGC/1.3/CRS84
+    providers:
+      - type: feature
+        name: PostgreSQL
+        data:
+          host: ${POSTGRES_HOST:-db}
+          port: ${POSTGRES_PORT:-5432}
+          dbname: ${POSTGRES_DB:-alkis}
+          user: ${POSTGRES_USER:-alkis}
+          password: ${POSTGRES_PASSWORD:-alkis_change_me}
+          search_path: [public, meta]
+        id_field: fid
+        table: v_katasterbezirke
+        geom_field: geom
+        storage_crs: http://www.opengis.net/def/crs/EPSG/0/25832
+        crs:
+          - http://www.opengis.net/def/crs/OGC/1.3/CRS84
+          - http://www.opengis.net/def/crs/EPSG/0/25832
+          - http://www.opengis.net/def/crs/EPSG/0/25833
+
+  verwaltungseinheiten:
+    type: collection
+    title: Verwaltungseinheiten (Administrative Units)
+    description: Normalized administrative boundaries (Land, Regierungsbezirk, Kreis, Gemeinde).
+    keywords: [verwaltungseinheiten, gemeinde, kreis, vg250]
+    extents:
+      spatial:
+        bbox: [5.5, 47.2, 15.2, 55.1]
+        crs: http://www.opengis.net/def/crs/OGC/1.3/CRS84
+    providers:
+      - type: feature
+        name: PostgreSQL
+        data:
+          host: ${POSTGRES_HOST:-db}
+          port: ${POSTGRES_PORT:-5432}
+          dbname: ${POSTGRES_DB:-alkis}
+          user: ${POSTGRES_USER:-alkis}
+          password: ${POSTGRES_PASSWORD:-alkis_change_me}
+          search_path: [public, meta]
+        id_field: fid
+        table: v_verwaltungseinheiten
+        geom_field: geom
+        storage_crs: http://www.opengis.net/def/crs/EPSG/0/25832
+        crs:
+          - http://www.opengis.net/def/crs/OGC/1.3/CRS84
+          - http://www.opengis.net/def/crs/EPSG/0/25832
+          - http://www.opengis.net/def/crs/EPSG/0/25833
+
+  coverage_status:
+    type: collection
+    title: Coverage & Attribution Status
+    description: Per-state, per-layer capability, freshness, license, and attribution status polygons.
+    keywords: [coverage, status, attribution, honesty]
+    extents:
+      spatial:
+        bbox: [5.5, 47.2, 15.2, 55.1]
+        crs: http://www.opengis.net/def/crs/OGC/1.3/CRS84
+    providers:
+      - type: feature
+        name: PostgreSQL
+        data:
+          host: ${POSTGRES_HOST:-db}
+          port: ${POSTGRES_PORT:-5432}
+          dbname: ${POSTGRES_DB:-alkis}
+          user: ${POSTGRES_USER:-alkis}
+          password: ${POSTGRES_PASSWORD:-alkis_change_me}
+          search_path: [public, meta]
+        id_field: fid
+        table: v_coverage_status
+        geom_field: geom
+        storage_crs: http://www.opengis.net/def/crs/EPSG/0/25832
+        crs:
+          - http://www.opengis.net/def/crs/OGC/1.3/CRS84
+          - http://www.opengis.net/def/crs/EPSG/0/25832
+          - http://www.opengis.net/def/crs/EPSG/0/25833

@@ -1,0 +1,93 @@
+# MapProxy 8.1.1 configuration — Bavaria ALKIS®-Parzellarkarte raster fallback.
+# Strictly clipped to Bavaria's polygon (EPSG:25832) so raster tiles never bleed
+# into neighboring states; transparent outside Bavaria.
+# Upstream license: CC BY 4.0 — © Bayerische Vermessungsverwaltung.
+
+services:
+  demo:
+  wmts:
+    restful: true
+    restful_template: '/{Layer}/{TileMatrixSet}/{TileMatrix}/{TileCol}/{TileRow}.{Format}'
+    kvp: true
+    md:
+      title: alkis-de-srv Bavaria Parzellarkarte Fallback (WMTS)
+      abstract: Cached ALKIS®-Parzellarkarte raster fallback for Bavaria (no parcel numbers). Clipped to Bavaria boundary.
+      fees: 'CC BY 4.0 — © Bayerische Vermessungsverwaltung'
+  wms:
+    srs: ['EPSG:3857', 'EPSG:25832', 'EPSG:4326']
+    image_formats: ['image/png']
+    md:
+      title: alkis-de-srv Bavaria Parzellarkarte Fallback (WMS)
+      abstract: Cached ALKIS®-Parzellarkarte raster fallback for Bavaria (no parcel numbers).
+      fees: 'CC BY 4.0 — © Bayerische Vermessungsverwaltung'
+
+layers:
+  - name: by_parzellarkarte_grau
+    title: Bavaria ALKIS Parzellarkarte (Grey, No Parcel Numbers)
+    sources: [by_parzellarkarte_grau_cache]
+  - name: by_parzellarkarte_farbe
+    title: Bavaria ALKIS Parzellarkarte (Color, No Parcel Numbers)
+    sources: [by_parzellarkarte_farbe_cache]
+
+caches:
+  by_parzellarkarte_grau_cache:
+    grids: [webmercator, utm32n]
+    sources: [by_parzellarkarte_grau_wms]
+    format: image/png
+    cache:
+      type: file
+  by_parzellarkarte_farbe_cache:
+    grids: [webmercator, utm32n]
+    sources: [by_parzellarkarte_farbe_wms]
+    format: image/png
+    cache:
+      type: file
+
+sources:
+  by_parzellarkarte_grau_wms:
+    type: wms
+    wms_opts:
+      version: 1.3.0
+    supported_srs: ['EPSG:25832', 'EPSG:3857']
+    req:
+      url: https://geoservices.bayern.de/od/wms/alkis/v1/parzellarkarte
+      layers: by_alkis_parzellarkarte_grau
+      transparent: true
+    coverage:
+      datasource: /data/vg250/vg250_by.gpkg
+      srs: 'EPSG:25832'
+      clip: true
+
+  by_parzellarkarte_farbe_wms:
+    type: wms
+    wms_opts:
+      version: 1.3.0
+    supported_srs: ['EPSG:25832', 'EPSG:3857']
+    req:
+      url: https://geoservices.bayern.de/od/wms/alkis/v1/parzellarkarte
+      layers: by_alkis_parzellarkarte_farbe
+      transparent: true
+    coverage:
+      datasource: /data/vg250/vg250_by.gpkg
+      srs: 'EPSG:25832'
+      clip: true
+
+grids:
+  webmercator:
+    base: GLOBAL_WEBMERCATOR
+  utm32n:
+    srs: 'EPSG:25832'
+    bbox: [250000, 5200000, 980000, 6150000]
+    bbox_srs: 'EPSG:25832'
+    origin: nw
+
+globals:
+  cache:
+    base_dir: /cache
+    lock_dir: /cache/locks
+  http:
+    client_timeout: 30
+    headers:
+      User-Agent: 'alkis-de-srv/0.1.0 (+https://github.com/ElGorrion/alkis-de-srv)'
+  image:
+    resampling_method: bilinear

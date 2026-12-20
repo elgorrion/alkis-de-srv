@@ -1,0 +1,73 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "alkis-de-srv"
+version = "0.1.0"
+description = "Germany-wide, schema-normalized, Zero-PII ALKIS cadastral base service for QGIS"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.15,<3.16"
+authors = [{ name = "ElGorrion" }]
+keywords = ["alkis", "qgis", "postgis", "mvt", "ogc-api-features", "cadastre", "germany"]
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Scientific/Engineering :: GIS",
+]
+dependencies = [
+    "asyncpg>=0.32.0,<0.33",
+    "fastapi>=0.168.0,<0.170",
+    "httpx>=0.29.0,<0.30",
+    "jinja2>=3.1.6,<4",
+    "numpy>=2.0,<3",
+    "psycopg[binary]>=3.3.10,<4",
+    "pydantic>=2.14.4,<3",
+    "pydantic-settings>=2.16.4,<3",
+    "pyogrio>=0.13.0,<0.14",
+    "pyproj>=3.8.0,<4",
+    "pyyaml>=6.0.5,<7",
+    "shapely>=2.2.0,<3",
+    "typer>=0.29.5,<0.30",
+    "uvicorn[standard]>=0.58.0,<0.59",
+]
+
+[dependency-groups]
+dev = [
+    "mapbox-vector-tile>=2.3.0,<3",
+    "pytest>=9.2.0,<10",
+    "pytest-asyncio>=1.3.0,<2",
+    "ruff>=0.17.8,<0.18",
+    "ty>=1.5.0,<2",
+]
+
+[project.scripts]
+alkis-ingest = "alkis_de_srv.ingest.cli:app"
+alkis-api = "alkis_de_srv.api.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/alkis_de_srv"]
+
+[tool.ruff]
+target-version = "py315"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["B008"]
+
+[tool.ty.environment]
+python-version = "3.15"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "unit: fast pure offline unit tests",
+    "contract: offline contract tests against synthetic GML/GPKG/SHP fixtures",
+    "integration: Docker Compose end-to-end integration tests",
+    "live: opt-in read-only canary checks against live German state endpoints",
+]

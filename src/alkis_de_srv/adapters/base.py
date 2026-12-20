@@ -1,0 +1,129 @@
+"""Base transport adapter interfaces and shared HTTP utilities."""
+
+from __future__ import annotations
+
+import os
+from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from alkis_de_srv.config import LayerSourceConfig, StateSourceConfig
+from alkis_de_srv.models import LayerName, RawFeature
+
+
+class AdapterError(RuntimeError):
+    """Base error for upstream fetch or parsing failures."""
+
+
+class BBoxTooLargeError(AdapterError):
+    """Raised in live-proxy mode when requested bbox exceeds the safe anti-truncation cap."""
+
+
+@dataclass(slots=True)
+class FetchBatch:
+    """Container for fetched raw features and optional upstream change token."""
+
+    features: list[RawFeature] = field(default_factory=list)
+    etag_or_hash: str | None = None
+    skipped_unchanged: bool = False
+    warnings: list[str] = field(default_factory=list)
+
+
+def resolve_basic_auth(env_pair: tuple[str, str] | None) -> tuple[str, str] | None:
+    """Resolve optional (USER_ENV, PASS_ENV) credentials from environment variables."""
+    if not env_pair:
+        return None
+    user_var, pass_var = env_pair
+    user = os.environ.get(user_var)
+    password = os.environ.get(pass_var)
+    if not user or not password:
+        raise AdapterError(
+            f"Missing required environment credentials for BYO source: {user_var} / {pass_var}"
+        )
+    return user, password
+
+
+def build_http_client(
+    *,
+    timeout_s: float = 30.0,
+    user_agent: str = "alkis-de-srv/0.1.0",
+    auth: tuple[str, str] | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> httpx.Client:
+    return httpx.Client(
+        timeout=httpx.Timeout(timeout_s),
+        headers={"User-Agent": user_agent},
+        auth=auth,
+        follow_redirects=True,
+        transport=transport,
+    )
+
+
+class SourceAdapter(ABC):
+    """Abstract base class for all alkis-de-srv ingestion transport adapters."""
+
+    def __init__(
+        self,
+        *,
+        timeout_s: float = 30.0,
+        user_agent: str = "alkis-de-srv/0.1.0",
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.timeout_s = timeout_s
+        self.user_agent = user_agent
+        self.transport = transport
+
+    @abstractmethod
+    def iter_features(
+        self,
+        *,
+        land_code: str,
+        layer: LayerName,
+        state_cfg: StateSourceConfig,
+        layer_cfg: LayerSourceConfig,
+        previous_etag: str | None = None,
+    ) -> Iterator[RawFeature]:
+        """Yield RawFeature instances for one state x layer."""
+
+    def fetch_all(
+        self,
+        *,
+        land_code: str,
+        layer: LayerName,
+        state_cfg: StateSourceConfig,
+        layer_cfg: LayerSourceConfig,
+        previous_etag: str | None = None,
+    ) -> FetchBatch:
+        features = list(
+            self.iter_features(
+                land_code=land_code,
+                layer=layer,
+                state_cfg=state_cfg,
+                layer_cfg=layer_cfg,
+                previous_etag=previous_etag,
+            )
+        )
+        return FetchBatch(features=features)
+
+    def probe(self, *, layer_cfg: LayerSourceConfig) -> dict[str, Any]:
+        """Lightweight read-only reachability check (HTTP HEAD/GET Capabilities)."""
+        if not layer_cfg.url:
+            return {"ok": False, "detail": "No URL configured"}
+        auth = resolve_basic_auth(layer_cfg.env_basic_auth) if layer_cfg.env_basic_auth else None
+        with build_http_client(
+            timeout_s=self.timeout_s,
+            user_agent=self.user_agent,
+            auth=auth,
+            transport=self.transport,
+        ) as client:
+            resp = client.head(layer_cfg.url)
+            if resp.status_code >= 400:
+                resp = client.get(layer_cfg.url)
+            return {
+                "ok": resp.status_code < 400,
+                "status_code": resp.status_code,
+                "url": layer_cfg.url,
+            }

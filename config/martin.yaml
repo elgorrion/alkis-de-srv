@@ -1,0 +1,15 @@
+# MapLibre Martin 2.1.0 configuration for alkis-de-srv.
+# Served behind Caddy under /tiles via --route-prefix /tiles.
+listen_addresses: "0.0.0.0:3000"
+route_prefix: "/tiles"
+worker_processes: 4
+
+postgres:
+  connection_string: ${DATABASE_URL}
+  pool_size: 20
+  auto_publish:
+    tables: false
+    functions:
+      from_schemas:
+        - public
+      id_format: "{function}"

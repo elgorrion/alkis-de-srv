@@ -1,0 +1,263 @@
+"""High-level ingestion runner orchestrating adapters, normalization, SQL derivation, and swaps."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+import psycopg
+from psycopg import sql
+
+from alkis_de_srv.adapters import SqlDerivedAdapter, create_adapter
+from alkis_de_srv.config import AppSettings, SourcesRegistry
+from alkis_de_srv.ingest.swap import (
+    PartitionSwapResult,
+    _build_staging_indexes,
+    _partition_is_attached,
+    _table_exists,
+    ingest_rows_into_partition,
+    sweep_orphan_old_tables,
+)
+from alkis_de_srv.models import AdapterKind, CapabilityClass, LayerName, SourceMode
+from alkis_de_srv.normalize import normalize_batch
+
+
+def run_sql_derived_layer(
+    conn: psycopg.Connection[Any],
+    *,
+    land_code: str,
+    layer: LayerName,
+    registry: SourcesRegistry,
+) -> PartitionSwapResult:
+    """Execute SQL-derived layer build (e.g. Sachsen-Anhalt '15' katasterbezirke union)."""
+    state_cfg = registry.states[land_code]
+    layer_cfg = state_cfg.layers[layer]
+    if layer != LayerName.KATASTERBEZIRKE:
+        raise ValueError(f"SQL derivation is only defined for katasterbezirke, got {layer!r}")
+
+    started = time.monotonic()
+    run_id = uuid.uuid4()
+    run_short = run_id.hex[:8]
+    layer_str = str(layer)
+    staging_name = f"{layer_str}_{land_code}_{run_short}"
+    partition_name = f"{layer_str}_{land_code}"
+    old_name = f"{layer_str}_{land_code}_old_{run_short}"
+
+    sweep_orphan_old_tables(conn)
+    with conn.cursor() as cur:
+        cur.execute(
+            sql.SQL(
+                "CREATE TABLE staging.{} (LIKE public.{} INCLUDING DEFAULTS INCLUDING CONSTRAINTS)"
+            ).format(sql.Identifier(staging_name), sql.Identifier(layer_str))
+        )
+        union_sql = SqlDerivedAdapter.build_katasterbezirke_union_sql(
+            land_code=land_code, staging_name=staging_name
+        )
+        cur.execute(union_sql)
+        cur.execute(sql.SQL("SELECT count(*) FROM staging.{}").format(sql.Identifier(staging_name)))
+        row = cur.fetchone()
+        staged_count = int(row[0]) if row else 0
+        _build_staging_indexes(cur, layer=layer, staging_name=staging_name, land_code=land_code)
+    conn.commit()
+
+    attached = _partition_is_attached(conn, layer_str, partition_name)
+    conn.commit()
+    if attached:
+        prev_ac = conn.autocommit
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql.SQL("ALTER TABLE public.{} DETACH PARTITION public.{} CONCURRENTLY").format(
+                        sql.Identifier(layer_str), sql.Identifier(partition_name)
+                    )
+                )
+        finally:
+            conn.autocommit = prev_ac
+
+    now = datetime.now(UTC)
+    duration_s = time.monotonic() - started
+    with conn.transaction(), conn.cursor() as cur:
+        if _table_exists(conn, "public", partition_name):
+            cur.execute(
+                sql.SQL("ALTER TABLE public.{} RENAME TO {}").format(
+                    sql.Identifier(partition_name), sql.Identifier(old_name)
+                )
+            )
+        cur.execute(
+            sql.SQL("ALTER TABLE staging.{} SET SCHEMA public").format(sql.Identifier(staging_name))
+        )
+        cur.execute(
+            sql.SQL("ALTER TABLE public.{} RENAME TO {}").format(
+                sql.Identifier(staging_name), sql.Identifier(partition_name)
+            )
+        )
+        cur.execute(
+            sql.SQL("ALTER TABLE public.{} ATTACH PARTITION public.{} FOR VALUES IN ({})").format(
+                sql.Identifier(layer_str), sql.Identifier(partition_name), sql.Literal(land_code)
+            )
+        )
+        cur.execute(
+            """
+            INSERT INTO meta.state_layer_status (
+                land_code, layer_name, capability_class, source_mode,
+                last_success_at, last_attempt_at, last_status, last_error,
+                feature_count, license_id, license_url, attribution_text
+            ) VALUES (
+                %s, %s, %s::meta.capability_class, 'derived_sql', %s, %s, 'ok', NULL, %s, %s, %s, %s
+            )
+            ON CONFLICT (land_code, layer_name) DO UPDATE SET
+                capability_class = EXCLUDED.capability_class,
+                source_mode = 'derived_sql',
+                last_success_at = EXCLUDED.last_success_at,
+                last_attempt_at = EXCLUDED.last_attempt_at,
+                last_status = 'ok',
+                last_error = NULL,
+                feature_count = EXCLUDED.feature_count
+            """,
+            (
+                land_code,
+                layer_str,
+                str(layer_cfg.capability),
+                now,
+                now,
+                staged_count,
+                state_cfg.license_id,
+                registry.license_url_for(state_cfg.license_id),
+                state_cfg.rendered_attribution(),
+            ),
+        )
+    with conn.cursor() as cur:
+        cur.execute(sql.SQL("DROP TABLE IF EXISTS public.{}").format(sql.Identifier(old_name)))
+    conn.commit()
+
+    return PartitionSwapResult(
+        run_id=run_id,
+        land_code=land_code,
+        layer=layer,
+        status="ok",
+        rows_staged=staged_count,
+        rows_invalid_fixed=0,
+        duration_s=duration_s,
+    )
+
+
+def ingest_state_layer(
+    conn: psycopg.Connection[Any],
+    *,
+    land_code: str,
+    layer: LayerName,
+    registry: SourcesRegistry,
+    settings: AppSettings,
+    transport: httpx.BaseTransport | None = None,
+) -> PartitionSwapResult:
+    """Run full fetch -> normalize -> quality gates -> atomic swap for one state x layer."""
+    state_cfg = registry.states[land_code]
+    layer_cfg = state_cfg.layers[layer]
+
+    if layer_cfg.capability == CapabilityClass.OPEN_RASTER_NO_NUMBERS or (
+        layer_cfg.adapter == AdapterKind.RASTER_PROXY
+    ):
+        return PartitionSwapResult(
+            run_id=uuid.uuid4(),
+            land_code=land_code,
+            layer=layer,
+            status="skipped",
+            rows_staged=0,
+            rows_invalid_fixed=0,
+            duration_s=0.0,
+            error_detail="Layer served via MapProxy raster fallback",
+        )
+
+    if layer_cfg.adapter == AdapterKind.SQL_DERIVED:
+        return run_sql_derived_layer(conn, land_code=land_code, layer=layer, registry=registry)
+
+    adapter = create_adapter(
+        layer_cfg.adapter,
+        timeout_s=settings.http_timeout_s,
+        user_agent=settings.user_agent,
+        transport=transport,
+    )
+    batch = adapter.fetch_all(
+        land_code=land_code,
+        layer=layer,
+        state_cfg=state_cfg,
+        layer_cfg=layer_cfg,
+    )
+    if batch.skipped_unchanged:
+        return PartitionSwapResult(
+            run_id=uuid.uuid4(),
+            land_code=land_code,
+            layer=layer,
+            status="skipped",
+            rows_staged=0,
+            rows_invalid_fixed=0,
+            duration_s=0.0,
+        )
+
+    normalized = normalize_batch(
+        batch.features,
+        layer=layer,
+        land_code=land_code,
+        state_cfg=state_cfg,
+    )
+    return ingest_rows_into_partition(
+        conn,
+        rows=normalized.rows,
+        land_code=land_code,
+        layer=layer,
+        state_cfg=state_cfg,
+        layer_cfg=layer_cfg,
+        license_url=registry.license_url_for(state_cfg.license_id),
+        rows_invalid_fixed=normalized.rows_invalid_fixed,
+        etag_or_hash=batch.etag_or_hash,
+        source_mode=SourceMode.CENTRAL_POSTGIS,
+    )
+
+
+def probe_all_sources(
+    registry: SourcesRegistry,
+    *,
+    states: list[str] | None = None,
+    timeout_s: float = 15.0,
+    transport: httpx.BaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Read-only reachability probe across configured state endpoints."""
+    codes = states or list(registry.states.keys())
+    results: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for code in codes:
+        st = registry.states[code]
+        for layer, lcfg in st.layers.items():
+            if lcfg.adapter in (AdapterKind.SQL_DERIVED,):
+                results.append(
+                    {"land_code": code, "layer": str(layer), "ok": True, "mode": "sql_derived"}
+                )
+                continue
+            if not lcfg.url or lcfg.url in seen_urls:
+                continue
+            seen_urls.add(lcfg.url)
+            try:
+                adapter = (
+                    create_adapter(lcfg.adapter, timeout_s=timeout_s, transport=transport)
+                    if lcfg.adapter != AdapterKind.RASTER_PROXY
+                    else create_adapter(
+                        AdapterKind.BULK_GPKG_INDEX, timeout_s=timeout_s, transport=transport
+                    )
+                )
+                info = adapter.probe(layer_cfg=lcfg)
+                results.append({"land_code": code, "layer": str(layer), **info})
+            except Exception as exc:
+                results.append(
+                    {
+                        "land_code": code,
+                        "layer": str(layer),
+                        "url": lcfg.url,
+                        "ok": False,
+                        "error": str(exc),
+                    }
+                )
+    return results

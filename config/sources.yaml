@@ -1,0 +1,778 @@
+# Declarative source registry for alkis-de-srv.
+# Verified against live German state & BKG endpoints (2026-12-20).
+# Operator overrides (e.g. BYO licensed Bavaria access or local extracts) belong
+# in gitignored config/sources.local.yaml and are deep-merged at load time.
+schema_version: 1
+default_schedule: monthly
+
+license_urls:
+  "CC BY 4.0": "https://creativecommons.org/licenses/by/4.0/"
+  "dl-de/by-2-0": "https://www.govdata.de/dl-de/by-2-0"
+  "dl-de/zero-2-0": "https://www.govdata.de/dl-de/zero-2-0"
+  "HVGG Open (zero-equivalent)": "https://gds.hessen.de/INTERSHOP/web/WFS/HLBG-Geodaten-Site/de_DE/-/EUR/Default-Start"
+
+base_boundaries:
+  bkg_vg250:
+    name: "BKG VG250 (Base Boundaries)"
+    native_crs: EPSG:25832
+    schedule: monthly
+    adapter: bulk_gpkg_index
+    schema_mapper: bkg_vg250
+    url: https://daten.gdz.bkg.bund.de/produkte/vg/vg250_ebenen_0101/aktuell/vg250_01-01.utm32s.gpkg.ebenen.zip
+    size_mb: 70.6
+    updated: "2026-07-21"
+    feature_types:
+      - vg250_lan
+      - vg250_rbz
+      - vg250_krs
+      - vg250_gem
+    license_id: "dl-de/by-2-0"
+    attribution: "© GeoBasis-DE / BKG (<YYYY>), dl-de/by-2-0"
+
+states:
+  "01":
+    name: Schleswig-Holstein
+    iso_code: DE-SH
+    native_crs: EPSG:25832
+    schedule: monthly
+    license_id: "CC BY 4.0"
+    attribution: "© GeoBasis-DE/LVermGeo SH/CC BY 4.0"
+    schema_mapper: ave
+    bbox_25832: [450000, 5910000, 660000, 6105000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: atom_stored_query
+        url: https://dienste.gdi-sh.de/WFS_SH_ALKIS_vereinf_OpenGBD
+        derived_from: https://dienste.gdi-sh.de/SH_OpenGBD/feeds/Atom_SH_ALKIS_vereinf_OpenGBD/Atom_SH_ALKIS_vereinf_OpenGBD.xml
+        feature_type: ave:Flurstueck
+      gebaeude:
+        capability: open_vector_full
+        adapter: atom_stored_query
+        url: https://dienste.gdi-sh.de/WFS_SH_ALKIS_vereinf_OpenGBD
+        derived_from: https://dienste.gdi-sh.de/SH_OpenGBD/feeds/Atom_SH_ALKIS_vereinf_OpenGBD/Atom_SH_ALKIS_vereinf_OpenGBD.xml
+        feature_type: ave:GebaeudeBauwerk
+      nutzung:
+        capability: open_vector_full
+        adapter: atom_stored_query
+        url: https://dienste.gdi-sh.de/WFS_SH_ALKIS_vereinf_OpenGBD
+        derived_from: https://dienste.gdi-sh.de/SH_OpenGBD/feeds/Atom_SH_ALKIS_vereinf_OpenGBD/Atom_SH_ALKIS_vereinf_OpenGBD.xml
+        feature_type: ave:Nutzung
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: atom_stored_query
+        url: https://dienste.gdi-sh.de/WFS_SH_ALKIS_vereinf_OpenGBD
+        derived_from: https://dienste.gdi-sh.de/SH_OpenGBD/feeds/Atom_SH_ALKIS_vereinf_OpenGBD/Atom_SH_ALKIS_vereinf_OpenGBD.xml
+        feature_type: ave:Katasterbezirk
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: atom_stored_query
+        url: https://dienste.gdi-sh.de/WFS_SH_ALKIS_vereinf_OpenGBD
+        derived_from: https://dienste.gdi-sh.de/SH_OpenGBD/feeds/Atom_SH_ALKIS_vereinf_OpenGBD/Atom_SH_ALKIS_vereinf_OpenGBD.xml
+        feature_type: ave:Verwaltungseinheit
+
+  "02":
+    name: Hamburg
+    iso_code: DE-HH
+    native_crs: EPSG:25832
+    schedule: weekly
+    license_id: "dl-de/by-2-0"
+    attribution: "Freie und Hansestadt Hamburg, Landesbetrieb Geoinformation und Vermessung (LGV)"
+    schema_mapper: ave
+    bbox_25832: [460000, 5915000, 590000, 5985000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://geodienste.hamburg.de/WFS_HH_ALKIS_vereinfacht
+        feature_type: ave:Flurstueck
+        paging: false
+        count_default: null
+      gebaeude:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://geodienste.hamburg.de/WFS_HH_ALKIS_vereinfacht
+        feature_type: ave:GebaeudeBauwerk
+        paging: false
+        count_default: null
+      nutzung:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://geodienste.hamburg.de/WFS_HH_ALKIS_vereinfacht
+        feature_type: ave:Nutzung
+        paging: false
+        count_default: null
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://geodienste.hamburg.de/WFS_HH_ALKIS_vereinfacht
+        feature_type: ave:Katasterbezirk
+        paging: false
+        count_default: null
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://geodienste.hamburg.de/WFS_HH_ALKIS_vereinfacht
+        feature_type: ave:Verwaltungseinheit
+        paging: false
+        count_default: null
+
+  "03":
+    name: Niedersachsen
+    iso_code: DE-NI
+    native_crs: EPSG:25832
+    schedule: monthly
+    license_id: "CC BY 4.0"
+    attribution: "LGLN (<YYYY>) Creative Commons Namensnennung – 4.0 International (CC BY 4.0)"
+    schema_mapper: ave
+    bbox_25832: [335000, 5680000, 680000, 5985000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: bulk_gpkg_index
+        url: https://alkis.stac.lgln.niedersachsen.de/collections/alkis-landkreise/items
+        fallback_source: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkis_wfs_einfach
+        feature_type: ave:Flurstueck
+        paging: false
+        count_default: 10000
+      gebaeude:
+        capability: open_vector_full
+        adapter: bulk_gpkg_index
+        url: https://alkis.stac.lgln.niedersachsen.de/collections/alkis-hausumringe/items
+        fallback_source: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkis_wfs_einfach
+        feature_type: ave:GebaeudeBauwerk
+        paging: false
+        count_default: 10000
+      nutzung:
+        capability: open_vector_full
+        adapter: bulk_gpkg_index
+        url: https://alkis.stac.lgln.niedersachsen.de/collections/alkis-landnutzung/items
+        fallback_source: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkis_wfs_einfach
+        feature_type: ave:Nutzung
+        paging: false
+        count_default: 10000
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: bulk_gpkg_index
+        url: https://alkis.stac.lgln.niedersachsen.de/collections/alkis-landkreise/items
+        fallback_source: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkis_wfs_einfach
+        feature_type: ave:Katasterbezirk
+        paging: false
+        count_default: 10000
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: bulk_gpkg_index
+        url: https://alkis.stac.lgln.niedersachsen.de/collections/alkis-verwaltungseinheiten/items
+        fallback_source: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkis_wfs_einfach
+        feature_type: ave:Verwaltungseinheit
+        paging: false
+        count_default: 10000
+
+  "04":
+    name: Bremen
+    iso_code: DE-HB
+    native_crs: EPSG:25832
+    schedule: weekly
+    license_id: "CC BY 4.0"
+    attribution: "GeoBremen (<YYYY>) Creative Commons Namensnennung – 4.0 International (CC BY 4.0)"
+    schema_mapper: hb_ax
+    bbox_25832: [465000, 5870000, 505000, 5945000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkishb_wfs_sf
+        feature_type: adv:AX_Flurstueck
+        paging: false
+        count_default: null
+      gebaeude:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkishb_wfs_sf
+        feature_type: adv:AX_Gebaeude
+        paging: false
+        count_default: null
+      nutzung:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkishb_wfs_sf
+        feature_type: adv:AX_TatsaechlicheNutzung
+        paging: false
+        count_default: null
+        verification_note: Confirm exact adv:AX_* land-use feature type list from live GetCapabilities before full HB ingest.
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkishb_wfs_sf
+        feature_type: adv:AX_Gemarkung
+        paging: false
+        count_default: null
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkishb_wfs_sf
+        feature_type: adv:AX_Gemeinde
+        paging: false
+        count_default: null
+
+  "05":
+    name: Nordrhein-Westfalen
+    iso_code: DE-NW
+    native_crs: EPSG:25832
+    schedule: monthly
+    license_id: "dl-de/zero-2-0"
+    attribution: "Geobasis NRW (dl-de/zero-2-0 — keine Namensnennung erforderlich)"
+    schema_mapper: ave
+    bbox_25832: [280000, 5575000, 535000, 5820000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: bulk_gpkg_index
+        url: https://www.opengeodata.nrw.de/produkte/geobasis/lk/akt/gru_vereinfacht_gpkg/index.json
+        fallback_source: https://www.wfs.nrw.de/geobasis/wfs_nw_alkis_vereinfacht
+        feature_type: ave:Flurstueck
+        paging: false
+      gebaeude:
+        capability: open_vector_full
+        adapter: bulk_gpkg_index
+        url: https://www.opengeodata.nrw.de/produkte/geobasis/lk/akt/gru_vereinfacht_gpkg/index.json
+        fallback_source: https://www.wfs.nrw.de/geobasis/wfs_nw_alkis_vereinfacht
+        feature_type: ave:GebaeudeBauwerk
+        paging: false
+      nutzung:
+        capability: open_vector_full
+        adapter: bulk_gpkg_index
+        url: https://www.opengeodata.nrw.de/produkte/geobasis/lk/akt/gru_vereinfacht_gpkg/index.json
+        fallback_source: https://www.wfs.nrw.de/geobasis/wfs_nw_alkis_vereinfacht
+        feature_type: ave:Nutzung
+        paging: false
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: bulk_gpkg_index
+        url: https://www.opengeodata.nrw.de/produkte/geobasis/lk/akt/gru_vereinfacht_gpkg/index.json
+        fallback_source: https://www.wfs.nrw.de/geobasis/wfs_nw_alkis_vereinfacht
+        feature_type: ave:Katasterbezirk
+        paging: false
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: bulk_gpkg_index
+        url: https://www.opengeodata.nrw.de/produkte/geobasis/lk/akt/gru_vereinfacht_gpkg/index.json
+        fallback_source: https://www.wfs.nrw.de/geobasis/wfs_nw_alkis_vereinfacht
+        feature_type: ave:Verwaltungseinheit
+        paging: false
+
+  "06":
+    name: Hessen
+    iso_code: DE-HE
+    native_crs: EPSG:25832
+    schedule: monthly
+    license_id: "HVGG Open (zero-equivalent)"
+    attribution: "Hessische Verwaltung für Bodenmanagement und Geoinformation (HVBG) — kostenfrei gem. § 24 HVGG"
+    schema_mapper: ave
+    bbox_25832: [410000, 5470000, 590000, 5725000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.gds.hessen.de/wfs2/aaa-suite/cgi-bin/alkis/vereinf/wfs
+        feature_type: ave:Flurstueck
+        paging: false
+        count_default: 100000
+      gebaeude:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.gds.hessen.de/wfs2/aaa-suite/cgi-bin/alkis/vereinf/wfs
+        feature_type: ave:GebaeudeBauwerk
+        paging: false
+        count_default: 100000
+      nutzung:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.gds.hessen.de/wfs2/aaa-suite/cgi-bin/alkis/vereinf/wfs
+        feature_type: ave:Nutzung
+        paging: false
+        count_default: 100000
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.gds.hessen.de/wfs2/aaa-suite/cgi-bin/alkis/vereinf/wfs
+        feature_type: ave:Katasterbezirk
+        paging: false
+        count_default: 100000
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.gds.hessen.de/wfs2/aaa-suite/cgi-bin/alkis/vereinf/wfs
+        feature_type: ave:Verwaltungseinheit
+        paging: false
+        count_default: 100000
+
+  "07":
+    name: Rheinland-Pfalz
+    iso_code: DE-RP
+    native_crs: EPSG:25832
+    schedule: monthly
+    license_id: "dl-de/by-2-0"
+    attribution: "© GeoBasis-DE / LVermGeoRP (<YYYY>), dl-de/by-2-0, http://www.lvermgeo.rlp.de [Daten bearbeitet]"
+    schema_mapper: ave
+    bbox_25832: [290000, 5425000, 470000, 5645000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://www.geoportal.rlp.de/registry/wfs/519
+        feature_type: ave:Flurstueck
+        paging: true
+        count_default: 100000
+      gebaeude:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://www.geoportal.rlp.de/registry/wfs/519
+        feature_type: ave:GebaeudeBauwerk
+        paging: true
+        count_default: 100000
+      nutzung:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://www.geoportal.rlp.de/registry/wfs/519
+        feature_type: ave:Nutzung
+        paging: true
+        count_default: 100000
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://geo5.service24.rlp.de/wfs/verwaltungsgrenzen_rp.fcgi
+        feature_type: "vermkv:gemarkungen_rlp,vermkv:fluren_rlp"
+        paging: true
+        verification_note: Confirm separate RLP WFS carrying vermkv:gemarkungen_rlp / vermkv:fluren_rlp before production ingest.
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://geo5.service24.rlp.de/wfs/verwaltungsgrenzen_rp.fcgi
+        fallback_source: bkg_vg250
+        feature_type: vermkv:gemeinden_rlp
+
+  "08":
+    name: Baden-Württemberg
+    iso_code: DE-BW
+    native_crs: EPSG:25832
+    schedule: monthly
+    license_id: "dl-de/by-2-0"
+    attribution: "LGL-BW (<YYYY>) Datenlizenz Deutschland - Namensnennung - Version 2.0, www.lgl-bw.de"
+    schema_mapper: bw_nora
+    bbox_25832: [385000, 5265000, 615000, 5520000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://owsproxy.lgl-bw.de/owsproxy/wfs/WFS_LGL-BW_ALKIS
+        feature_type: nora:v_al_flurstueck
+        paging: true
+        count_default: 1000000
+      gebaeude:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://owsproxy.lgl-bw.de/owsproxy/wfs/WFS_LGL-BW_ALKIS
+        feature_type: nora:v_al_gebaeude
+        paging: true
+        count_default: 1000000
+      nutzung:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://owsproxy.lgl-bw.de/owsproxy/wfs/WFS_LGL-BW_ALKIS
+        feature_type: nora:v_al_tatsaechliche_nutzung
+        paging: true
+        count_default: 1000000
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://owsproxy.lgl-bw.de/owsproxy/wfs/WFS_LGL-BW_ALKIS
+        feature_type: "nora:v_al_gemarkung,nora:v_al_flur"
+        paging: true
+        count_default: 1000000
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://owsproxy.lgl-bw.de/owsproxy/wfs/WFS_LGL-BW_ALKIS
+        feature_type: "nora:v_al_gemeinde,nora:v_al_kreis"
+        paging: true
+        count_default: 1000000
+
+  "09":
+    name: Bayern
+    iso_code: DE-BY
+    native_crs: EPSG:25832
+    schedule: monthly
+    license_id: "CC BY 4.0"
+    attribution: "© Bayerische Vermessungsverwaltung (<YYYY>), CC BY 4.0"
+    schema_mapper: by_opendata
+    bbox_25832: [495000, 5230000, 860000, 5610000]
+    layers:
+      flurstuecke:
+        capability: open_raster_no_numbers
+        adapter: raster_proxy
+        url: https://geoservices.bayern.de/od/wms/alkis/v1/parzellarkarte
+      gebaeude:
+        capability: open_vector_full
+        adapter: bulk_shp_zip
+        url: https://geodaten.bayern.de/odd/m/3/daten/hausumringe/bezirk/kml/HU_regierungsbezirk.kml?service=kml
+        derived_from: "091..097_*_Hausumringe.zip"
+      nutzung:
+        capability: open_vector_full
+        adapter: bulk_gpkg_index
+        url: https://geodaten.bayern.de/odd/m/3/daten/tn/Nutzung_kreis.gpkg
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: bulk_shp_zip
+        url: https://geodaten.bayern.de/odd/m/4/verwaltung/alkis-katasterbezirk.zip
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: bulk_shp_zip
+        url: https://geodaten.bayern.de/odd/m/4/verwaltung/alkis-verwaltung.zip
+    # Example BYO licensed override (place in gitignored config/sources.local.yaml):
+    #
+    # Option A — BYO licensed WFS (vector parcels, HTTP 401 without credentials):
+    # states:
+    #   "09":
+    #     layers:
+    #       flurstuecke:
+    #         capability: licensed_vector_configured
+    #         adapter: quadtree_wfs   # or paged_wfs if server advertises paging
+    #         schema_mapper: ave
+    #         url: https://geoservices.bayern.de/wfs/v1/ogc_alkis_ave.cgi
+    #         feature_type: ave:Flurstueck
+    #         env_basic_auth: [ALKIS_BY_WFS_USER, ALKIS_BY_WFS_PASS]
+    #
+    # Option B — locally mounted licensed extract:
+    # states:
+    #   "09":
+    #     layers:
+    #       flurstuecke:
+    #         capability: licensed_vector_configured
+    #         adapter: local_ogr
+    #         schema_mapper: ave
+    #         url: /data/licensed/by/
+
+  "10":
+    name: Saarland
+    iso_code: DE-SL
+    native_crs: EPSG:25832
+    schedule: weekly
+    license_id: "dl-de/by-2-0"
+    attribution: "© GeoBasis DE/LVGL-SL (<YYYY>), dl-de/by-2-0"
+    schema_mapper: sl_arcgis
+    bbox_25832: [305000, 5440000, 390000, 5505000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://geoportal.saarland.de/registry/wfs/414
+        feature_type: ALKIS_ALKIS_WFS_ohne_Eig:Flurstueck
+        paging: true
+        count_default: 10000
+      gebaeude:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://geoportal.saarland.de/registry/wfs/414
+        feature_type: ALKIS_ALKIS_WFS_ohne_Eig:GebaeudeBauwerk
+        paging: true
+        count_default: 10000
+      nutzung:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://geoportal.saarland.de/registry/wfs/414
+        feature_type: ALKIS_ALKIS_WFS_ohne_Eig:Nutzung
+        paging: true
+        count_default: 10000
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://geoportal.saarland.de/registry/wfs/414
+        feature_type: ALKIS_ALKIS_WFS_ohne_Eig:Katasterbezirk
+        paging: true
+        count_default: 10000
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://geoportal.saarland.de/registry/wfs/414
+        feature_type: ALKIS_ALKIS_WFS_ohne_Eig:Verwaltungseinheit
+        paging: true
+        count_default: 10000
+
+  "11":
+    name: Berlin
+    iso_code: DE-BE
+    native_crs: EPSG:25833
+    schedule: weekly
+    license_id: "dl-de/zero-2-0"
+    attribution: "Senatsverwaltung für Stadtentwicklung, Bauen und Wohnen Berlin (dl-de/zero-2-0)"
+    schema_mapper: be_alkis
+    bbox_25832: [770000, 5805000, 830000, 5855000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://gdi.berlin.de/services/wfs/alkis
+        feature_type: alkis:flurstuecke
+        paging: true
+        count_default: 1000000
+      gebaeude:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://gdi.berlin.de/services/wfs/alkis
+        feature_type: alkis:gebaeudeflaechen
+        paging: true
+        count_default: 1000000
+      nutzung:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://gdi.berlin.de/services/wfs/alkis
+        feature_type: alkis:tatsaechlichenutzungflaechen
+        paging: true
+        count_default: 1000000
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://gdi.berlin.de/services/wfs/alkis
+        feature_type: "alkis:gemarkung,alkis:flur"
+        paging: true
+        count_default: 1000000
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: paged_wfs
+        url: https://gdi.berlin.de/services/wfs/alkis
+        feature_type: "alkis:bezirk,alkis:land"
+        paging: true
+        count_default: 1000000
+
+  "12":
+    name: Brandenburg
+    iso_code: DE-BB
+    native_crs: EPSG:25833
+    schedule: monthly
+    license_id: "dl-de/by-2-0"
+    attribution: "© GeoBasis-DE/LGB, dl-de/by-2-0, (Daten geändert)"
+    schema_mapper: ave
+    bbox_25832: [645000, 5690000, 905000, 5955000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: bulk_shp_zip
+        url: https://data.geobasis-bb.de/geobasis/daten/alkis/Vektordaten/shape/
+        fallback_source: https://isk.geobasis-bb.de/ows/alkis_vereinf_wfs
+        feature_type: ave:Flurstueck
+        paging: false
+        count_default: 100000
+      gebaeude:
+        capability: open_vector_full
+        adapter: bulk_shp_zip
+        url: https://data.geobasis-bb.de/geobasis/daten/alkis/Vektordaten/shape/
+        fallback_source: https://isk.geobasis-bb.de/ows/alkis_vereinf_wfs
+        feature_type: ave:GebaeudeBauwerk
+        paging: false
+        count_default: 100000
+      nutzung:
+        capability: open_vector_full
+        adapter: bulk_shp_zip
+        url: https://data.geobasis-bb.de/geobasis/daten/alkis/Vektordaten/shape/
+        fallback_source: https://isk.geobasis-bb.de/ows/alkis_vereinf_wfs
+        feature_type: ave:Nutzung
+        paging: false
+        count_default: 100000
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: bulk_shp_zip
+        url: https://data.geobasis-bb.de/geobasis/daten/alkis/Vektordaten/shape/
+        fallback_source: https://isk.geobasis-bb.de/ows/alkis_vereinf_wfs
+        feature_type: ave:Katasterbezirk
+        paging: false
+        count_default: 100000
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: bulk_shp_zip
+        url: https://data.geobasis-bb.de/geobasis/daten/alkis/Vektordaten/shape/
+        fallback_source: https://isk.geobasis-bb.de/ows/alkis_vereinf_wfs
+        feature_type: ave:Verwaltungseinheit
+        paging: false
+        count_default: 100000
+
+  "13":
+    name: Mecklenburg-Vorpommern
+    iso_code: DE-MV
+    native_crs: EPSG:25833
+    schedule: monthly
+    license_id: "dl-de/by-2-0"
+    attribution: "© GeoBasis-DE/M-V <YYYY>"
+    schema_mapper: ave
+    bbox_25832: [600000, 5885000, 865000, 6085000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.geodaten-mv.de/dienste/alkis_wfs_einfach
+        feature_type: ave:Flurstueck
+        paging: false
+        count_default: 30000
+      gebaeude:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.geodaten-mv.de/dienste/alkis_wfs_einfach
+        feature_type: ave:GebaeudeBauwerk
+        paging: false
+        count_default: 30000
+      nutzung:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.geodaten-mv.de/dienste/alkis_wfs_einfach
+        feature_type: ave:Nutzung
+        paging: false
+        count_default: 30000
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.geodaten-mv.de/dienste/alkis_wfs_einfach
+        feature_type: ave:Katasterbezirk
+        paging: false
+        count_default: 30000
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.geodaten-mv.de/dienste/alkis_wfs_einfach
+        feature_type: ave:Verwaltungseinheit
+        paging: false
+        count_default: 30000
+
+  "14":
+    name: Sachsen
+    iso_code: DE-SN
+    native_crs: EPSG:25833
+    schedule: monthly
+    license_id: "dl-de/by-2-0"
+    attribution: "Landesamt für Geobasisinformation Sachsen (GeoSN) (https://geoportal.sachsen.de/cps/geosn.html)"
+    schema_mapper: ave
+    bbox_25832: [690000, 5560000, 945000, 5745000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://geodienste.sachsen.de/aaa/public_alkis/vereinf/wfs
+        feature_type: ave:Flurstueck
+        paging: false
+        count_default: 20000
+      gebaeude:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://geodienste.sachsen.de/aaa/public_alkis/vereinf/wfs
+        feature_type: ave:GebaeudeBauwerk
+        paging: false
+        count_default: 20000
+      nutzung:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://geodienste.sachsen.de/aaa/public_alkis/vereinf/wfs
+        feature_type: ave:Nutzung
+        paging: false
+        count_default: 20000
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://geodienste.sachsen.de/aaa/public_alkis/vereinf/wfs
+        feature_type: ave:Katasterbezirk
+        paging: false
+        count_default: 20000
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://geodienste.sachsen.de/aaa/public_alkis/vereinf/wfs
+        feature_type: ave:Verwaltungseinheit
+        paging: false
+        count_default: 20000
+
+  "15":
+    name: Sachsen-Anhalt
+    iso_code: DE-ST
+    native_crs: EPSG:25832
+    schedule: monthly
+    license_id: "dl-de/by-2-0"
+    attribution: "© GeoBasis-DE / LVermGeo LSA (<YYYY>)"
+    verification_note: Verify exact verbatim Quellenvermerk on lvermgeo.sachsen-anhalt.de before public release.
+    schema_mapper: ave
+    bbox_25832: [600000, 5645000, 795000, 5885000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.geodatenportal.sachsen-anhalt.de/wss/service/ST_LVermGeo_ALKIS_WFS_OpenData/guest
+        feature_type: ave:Flurstueck
+        paging: false
+        count_default: 100000
+      gebaeude:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.geodatenportal.sachsen-anhalt.de/wss/service/ST_LVermGeo_ALKIS_WFS_OpenData/guest
+        feature_type: ave:GebaeudeBauwerk
+        paging: false
+        count_default: 100000
+      nutzung:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.geodatenportal.sachsen-anhalt.de/wss/service/ST_LVermGeo_ALKIS_WFS_OpenData/guest
+        feature_type: ave:Nutzung
+        paging: false
+        count_default: 100000
+      katasterbezirke:
+        capability: open_vector_derived
+        adapter: sql_derived
+        derived_from: flurstuecke
+      verwaltungseinheiten:
+        capability: open_vector_partial
+        adapter: bulk_gpkg_index
+        fallback_source: bkg_vg250
+        schema_mapper: bkg_vg250
+        url: https://daten.gdz.bkg.bund.de/produkte/vg/vg250_ebenen_0101/aktuell/vg250_01-01.utm32s.gpkg.ebenen.zip
+
+  "16":
+    name: Thüringen
+    iso_code: DE-TH
+    native_crs: EPSG:25832
+    schedule: monthly
+    license_id: "CC BY 4.0"
+    attribution: "© GDI-Th (CC BY 4.0)"
+    schema_mapper: ave
+    bbox_25832: [555000, 5560000, 765000, 5730000]
+    layers:
+      flurstuecke:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.geoproxy.geoportal-th.de/geoproxy/services/adv_alkis_wfs
+        feature_type: ave:Flurstueck
+        paging: false
+        count_default: 25000
+      gebaeude:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.geoproxy.geoportal-th.de/geoproxy/services/adv_alkis_wfs
+        feature_type: ave:GebaeudeBauwerk
+        paging: false
+        count_default: 25000
+      nutzung:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.geoproxy.geoportal-th.de/geoproxy/services/adv_alkis_wfs
+        feature_type: ave:Nutzung
+        paging: false
+        count_default: 25000
+      katasterbezirke:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.geoproxy.geoportal-th.de/geoproxy/services/adv_alkis_wfs
+        feature_type: ave:Katasterbezirk
+        paging: false
+        count_default: 25000
+      verwaltungseinheiten:
+        capability: open_vector_full
+        adapter: quadtree_wfs
+        url: https://www.geoproxy.geoportal-th.de/geoproxy/services/adv_alkis_wfs
+        feature_type: ave:Verwaltungseinheit
+        paging: false
+        count_default: 25000

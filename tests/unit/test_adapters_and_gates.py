@@ -1,0 +1,282 @@
+"""Offline unit tests for WFS/Bulk/ATOM/Live/Derived adapters and staging quality gates."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from shapely.geometry import MultiPolygon, box
+
+from alkis_de_srv.adapters import (
+    AtomStoredQueryAdapter,
+    BBoxTooLargeError,
+    LiveWfsProxyAdapter,
+    PagedWfsAdapter,
+    QuadtreeWfsAdapter,
+    SqlDerivedAdapter,
+)
+from alkis_de_srv.adapters.bulk import discover_bulk_urls
+from alkis_de_srv.config import load_sources_registry
+from alkis_de_srv.ingest.gates import QualityGateError, run_quality_gates
+from alkis_de_srv.models import LayerName
+
+pytestmark = pytest.mark.unit
+
+
+def _geojson_collection(features: list[dict[str, Any]], *, matched: int | None = None) -> bytes:
+    payload: dict[str, Any] = {
+        "type": "FeatureCollection",
+        "features": features,
+        "numberReturned": len(features),
+    }
+    if matched is not None:
+        payload["numberMatched"] = matched
+    return json.dumps(payload).encode("utf-8")
+
+
+def _parcel_geojson(oid: str, x0: float, y0: float) -> dict[str, Any]:
+    return {
+        "type": "Feature",
+        "id": oid,
+        "properties": {"oid": oid, "flstkennz": "061234001000010000__", "flstnrzae": "1"},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[x0, y0], [x0 + 10, y0], [x0 + 10, y0 + 10], [x0, y0 + 10], [x0, y0]]],
+        },
+    }
+
+
+def test_quadtree_splits_on_5xx_and_cap_and_deduplicates_border_features() -> None:
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    he_cfg = registry.states["06"]
+    lcfg = he_cfg.layers[LayerName.FLURSTUECKE].model_copy(update={"count_default": 3})
+
+    calls: list[str] = []
+    border_feat = _parcel_geojson("HE_BORDER", 499995.0, 5597495.0)
+    east_feat = _parcel_geojson("HE_EAST", 520000.0, 5550000.0)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bbox_str = request.url.params["BBOX"]
+        calls.append(bbox_str)
+        parts = [float(x) for x in bbox_str.split(",")[:4]]
+        width = parts[2] - parts[0]
+        # Simulate HTTP 500 on full-state oversized bbox
+        if width > 150_000:
+            return httpx.Response(500, text="Query timeout")
+        # Simulate cap hit on western half -> forces another split
+        if width > 80_000 and parts[0] < 450_000:
+            return httpx.Response(
+                200,
+                content=_geojson_collection(
+                    [
+                        border_feat,
+                        _parcel_geojson("HE_TMP1", 420000, 5500000),
+                        _parcel_geojson("HE_TMP2", 420050, 5500000),
+                    ],
+                    matched=5,
+                ),
+                headers={"content-type": "application/geo+json"},
+            )
+        # Return border feature in multiple overlapping quadrants to test deduplication
+        feats = [border_feat]
+        if parts[0] >= 500_000:
+            feats.append(east_feat)
+        return httpx.Response(
+            200,
+            content=_geojson_collection(feats, matched=len(feats)),
+            headers={"content-type": "application/geo+json"},
+        )
+
+    adapter = QuadtreeWfsAdapter(transport=httpx.MockTransport(handler))
+    features = list(
+        adapter.iter_features(
+            land_code="06", layer=LayerName.FLURSTUECKE, state_cfg=he_cfg, layer_cfg=lcfg
+        )
+    )
+    oids = sorted(f.properties["oid"] for f in features)
+    assert oids == ["HE_BORDER", "HE_EAST"]
+    assert len(calls) > 5
+
+
+def test_paged_wfs_iterates_startindex_until_complete() -> None:
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    be_cfg = registry.states["11"]
+    lcfg = be_cfg.layers[LayerName.FLURSTUECKE]
+
+    pages = {
+        0: _geojson_collection(
+            [_parcel_geojson("P1", 390000, 5819000), _parcel_geojson("P2", 390020, 5819000)],
+            matched=3,
+        ),
+        2: _geojson_collection([_parcel_geojson("P3", 390040, 5819000)], matched=3),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        start = int(request.url.params.get("STARTINDEX", "0"))
+        return httpx.Response(
+            200,
+            content=pages.get(start, _geojson_collection([], matched=3)),
+            headers={"content-type": "application/geo+json"},
+        )
+
+    adapter = PagedWfsAdapter(page_size=2, transport=httpx.MockTransport(handler))
+    feats = list(
+        adapter.iter_features(
+            land_code="11", layer=LayerName.FLURSTUECKE, state_cfg=be_cfg, layer_cfg=lcfg
+        )
+    )
+    assert [f.properties["oid"] for f in feats] == ["P1", "P2", "P3"]
+
+
+def test_atom_stored_query_parses_feed_and_fetches_gml() -> None:
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    sh_cfg = registry.states["01"]
+    lcfg = sh_cfg.layers[LayerName.FLURSTUECKE]
+
+    atom_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <link rel="section" href="https://dienste.gdi-sh.de/WFS_SH_ALKIS_vereinf_OpenGBD?SERVICE=WFS&amp;REQUEST=GetFeature&amp;STOREDQUERY_ID=urn:sh:muni1"/>
+      </entry>
+    </feed>"""
+    gml_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs/2.0"
+        xmlns:gml="http://www.opengis.net/gml/3.2"
+        xmlns:ave="http://repository.gdi-de.org/schemas/adv/produkt/alkis-vereinfacht/2.0"
+        numberMatched="1" numberReturned="1">
+      <wfs:member>
+        <ave:Flurstueck gml:id="DESH001">
+          <ave:flstkennz>011234001000100000__</ave:flstkennz>
+          <ave:flstnrzae>10</ave:flstnrzae>
+          <ave:flaeche>512.5</ave:flaeche>
+          <ave:geometrie>
+            <gml:Polygon srsName="urn:ogc:def:crs:EPSG::25832">
+              <gml:exterior><gml:LinearRing>
+                <gml:posList>
+                  570000 6010000 570020 6010000 570020 6010025 570000 6010025 570000 6010000
+                </gml:posList>
+              </gml:LinearRing></gml:exterior>
+            </gml:Polygon>
+          </ave:geometrie>
+        </ave:Flurstueck>
+      </wfs:member>
+    </wfs:FeatureCollection>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "Atom_SH" in str(request.url):
+            return httpx.Response(
+                200, content=atom_xml, headers={"content-type": "application/xml"}
+            )
+        return httpx.Response(200, content=gml_xml, headers={"content-type": "application/xml"})
+
+    adapter = AtomStoredQueryAdapter(transport=httpx.MockTransport(handler))
+    feats = list(
+        adapter.iter_features(
+            land_code="01", layer=LayerName.FLURSTUECKE, state_cfg=sh_cfg, layer_cfg=lcfg
+        )
+    )
+    assert len(feats) == 1
+    assert feats[0].properties["flstkennz"] == "011234001000100000__"
+    assert feats[0].source_oid_hint == "DESH001"
+
+
+def test_discover_bulk_urls_supports_nrw_stac_kml_html() -> None:
+    nrw = json.dumps({"datasets": [{"files": [{"name": "alkis_05111.zip"}]}]}).encode()
+    assert discover_bulk_urls("https://example.org/nrw/index.json", nrw) == [
+        "https://example.org/nrw/alkis_05111.zip"
+    ]
+
+    stac = json.dumps(
+        {"features": [{"assets": {"gpkg": {"href": "https://ni.example/lk03.zip"}}}]}
+    ).encode()
+    assert discover_bulk_urls("https://ni.example/items", stac) == ["https://ni.example/lk03.zip"]
+
+    kml = b"""<kml><Document>
+      <Placemark><description>https://geodaten.bayern.de/091_Oberbayern_Hausumringe.zip</description></Placemark>
+      <Placemark><description>https://geodaten.bayern.de/097_Schwaben_Hausumringe.zip</description></Placemark>
+    </Document></kml>"""
+    assert discover_bulk_urls("https://geodaten.bayern.de/HU.kml", kml) == [
+        "https://geodaten.bayern.de/091_Oberbayern_Hausumringe.zip",
+        "https://geodaten.bayern.de/097_Schwaben_Hausumringe.zip",
+    ]
+
+    html = b'<a href="alkis_12051.zip">lk</a><a href="readme.txt">txt</a>'
+    assert discover_bulk_urls("https://data.geobasis-bb.de/shape/", html) == [
+        "https://data.geobasis-bb.de/shape/alkis_12051.zip"
+    ]
+
+
+def test_live_wfs_proxy_rejects_oversized_bbox() -> None:
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    nw_cfg = registry.states["05"]
+    lcfg = nw_cfg.layers[LayerName.FLURSTUECKE]
+
+    adapter = LiveWfsProxyAdapter(max_bbox_km2=25.0)
+    # 20 km x 20 km = 400 km^2 -> must reject immediately without hitting upstream
+    with pytest.raises(BBoxTooLargeError, match="exceeds live proxy cap"):
+        adapter.fetch_bbox(
+            bbox_25832=(350_000, 5_650_000, 370_000, 5_670_000),
+            land_code="05",
+            layer=LayerName.FLURSTUECKE,
+            state_cfg=nw_cfg,
+            layer_cfg=lcfg,
+        )
+
+
+def test_sql_derived_adapter_generates_st_unary_union() -> None:
+    composed = SqlDerivedAdapter.build_katasterbezirke_union_sql(
+        land_code="15", staging_name="katasterbezirke_15_abcd1234"
+    )
+    stmt = composed.as_string()
+    assert '"public"."flurstuecke_15"' in stmt
+    assert "ST_UnaryUnion" in stmt
+    assert "'gemarkung'" in stmt and "'flur'" in stmt
+
+
+def test_quality_gates_enforce_retention_uniqueness_and_bounds() -> None:
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    nw_cfg = registry.states["05"]
+    valid_poly = MultiPolygon([box(360000, 5650000, 360050, 5650050)])
+    base_row = {
+        "land_code": "05",
+        "flstkennz": "051234001000010000__",
+        "land_name": "Nordrhein-Westfalen",
+        "gemarkung_code": "051234",
+        "source_oid": "OID1",
+        "geom": valid_poly,
+        "label_pt": valid_poly.representative_point(),
+    }
+
+    # Retention failure: 1 row vs 100 previous rows (< 0.90)
+    with pytest.raises(QualityGateError, match="Non-regression count gate failed"):
+        run_quality_gates(
+            [base_row],
+            layer=LayerName.FLURSTUECKE,
+            land_code="05",
+            state_cfg=nw_cfg,
+            previous_feature_count=100,
+        )
+
+    # Duplicate PK failure when deduplication disabled
+    with pytest.raises(QualityGateError, match="Duplicate primary key"):
+        run_quality_gates(
+            [base_row, dict(base_row)],
+            layer=LayerName.FLURSTUECKE,
+            land_code="05",
+            state_cfg=nw_cfg,
+            allow_deduplicate=False,
+        )
+
+    # Out-of-bounds geometry failure
+    outside_row = dict(base_row)
+    outside_row["geom"] = MultiPolygon([box(800000, 5300000, 800050, 5300050)])
+    with pytest.raises(QualityGateError, match="outside state 05 bounds"):
+        run_quality_gates(
+            [outside_row],
+            layer=LayerName.FLURSTUECKE,
+            land_code="05",
+            state_cfg=nw_cfg,
+        )
