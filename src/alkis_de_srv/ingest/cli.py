@@ -57,20 +57,24 @@ def cmd_seed_meta() -> None:
 
 @app.command("ingest-vg250")
 def cmd_ingest_vg250(
-    cache_dir: Path = typer.Option(Path("data/vg250"), help="Cache directory for BKG VG250 ZIP"),
-    bavaria_clip_path: Path = typer.Option(
-        Path("data/vg250/vg250_by.gpkg"), help="Output GeoPackage for MapProxy Bavaria clip"
+    cache_dir: Path | None = typer.Option(
+        None, help="Cache directory for BKG VG250 ZIP (defaults to parent of VG250_GPKG_PATH)"
+    ),
+    bavaria_clip_path: Path | None = typer.Option(
+        None, help="Output GeoPackage for MapProxy Bavaria clip (defaults to VG250_GPKG_PATH)"
     ),
 ) -> None:
     """Download BKG VG250, populate meta.state_boundaries (16 states), and export Bavaria clip."""
     settings = AppSettings()
+    effective_clip = bavaria_clip_path or settings.vg250_gpkg_path
+    effective_cache = cache_dir or effective_clip.parent
     registry = load_sources_registry(settings.sources_path, settings.local_sources_path)
     with psycopg.connect(settings.database_url) as conn:
         report = ingest_vg250(
             conn,
             registry=registry,
-            cache_dir=cache_dir,
-            bavaria_clip_path=bavaria_clip_path,
+            cache_dir=effective_cache,
+            bavaria_clip_path=effective_clip,
             user_agent=settings.user_agent,
         )
     typer.echo(

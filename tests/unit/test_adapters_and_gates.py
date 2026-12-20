@@ -490,3 +490,89 @@ def test_direct_bulk_last_modified_uses_if_modified_since_and_reference_boundary
             state_cfg=nw_cfg,
             reference_boundary=ref_poly,
         )
+
+
+def test_legacy_untyped_validators_and_wfs_premature_empty_page() -> None:
+    from alkis_de_srv.adapters import AdapterError
+    from alkis_de_srv.adapters.bulk import _conditional_headers_for_token
+
+    # Legacy bare HTTP date -> If-Modified-Since (never If-None-Match)
+    lm_hdrs = _conditional_headers_for_token("Tue, 21 Jul 2026 11:42:39 GMT")
+    assert lm_hdrs == {"If-Modified-Since": "Tue, 21 Jul 2026 11:42:39 GMT"}
+
+    # Legacy bare 64-hex sha256 digest -> no conditional headers sent
+    assert _conditional_headers_for_token("a" * 64) == {}
+
+    # String numberMatched="3" continues across short pages; premature empty page raises
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    be_cfg = registry.states["11"]
+    lcfg = be_cfg.layers[LayerName.FLURSTUECKE]
+
+    def _feat(idx: int) -> dict[str, object]:
+        return {
+            "type": "Feature",
+            "id": f"F{idx}",
+            "properties": {"fsko": f"1100010190000{idx}0000__"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [
+                    [
+                        [390000, 5819000],
+                        [390010, 5819000],
+                        [390010, 5819010],
+                        [390000, 5819010],
+                        [390000, 5819000],
+                    ]
+                ],
+            },
+        }
+
+    def string_matched_handler(request: httpx.Request) -> httpx.Response:
+        start = int(request.url.params.get("STARTINDEX", "0"))
+        if start < 3:
+            body = {
+                "type": "FeatureCollection",
+                "numberMatched": "3",
+                "numberReturned": 1,
+                "features": [_feat(start + 1)],
+            }
+        else:
+            body = {
+                "type": "FeatureCollection",
+                "numberMatched": "3",
+                "numberReturned": 0,
+                "features": [],
+            }
+        return httpx.Response(200, json=body, headers={"content-type": "application/geo+json"})
+
+    ok_adapter = PagedWfsAdapter(page_size=2, transport=httpx.MockTransport(string_matched_handler))
+    ok_batch = ok_adapter.fetch_all(
+        land_code="11", layer=LayerName.FLURSTUECKE, state_cfg=be_cfg, layer_cfg=lcfg
+    )
+    assert len(ok_batch.features) == 3
+
+    def premature_empty_handler(request: httpx.Request) -> httpx.Response:
+        start = int(request.url.params.get("STARTINDEX", "0"))
+        if start == 0:
+            body = {
+                "type": "FeatureCollection",
+                "numberMatched": 3,
+                "numberReturned": 1,
+                "features": [_feat(1)],
+            }
+        else:
+            body = {
+                "type": "FeatureCollection",
+                "numberMatched": 3,
+                "numberReturned": 0,
+                "features": [],
+            }
+        return httpx.Response(200, json=body, headers={"content-type": "application/geo+json"})
+
+    bad_adapter = PagedWfsAdapter(
+        page_size=2, transport=httpx.MockTransport(premature_empty_handler)
+    )
+    with pytest.raises(AdapterError, match="terminated prematurely"):
+        bad_adapter.fetch_all(
+            land_code="11", layer=LayerName.FLURSTUECKE, state_cfg=be_cfg, layer_cfg=lcfg
+        )

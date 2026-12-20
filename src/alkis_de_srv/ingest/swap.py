@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, LiteralString, cast
+from typing import Any, Literal, LiteralString, cast
 
 import psycopg
 from psycopg import sql
@@ -255,6 +256,140 @@ def record_run_failure(
     conn.commit()
 
 
+_PG_DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(ms|s|min|h|d)?$", re.IGNORECASE)
+_PG_UNIT_TO_SECONDS = {
+    "ms": 0.001,
+    "s": 1.0,
+    "min": 60.0,
+    "h": 3600.0,
+    "d": 86400.0,
+}
+
+
+def _parse_pg_timeout_seconds(raw: str | None) -> float:
+    if not raw:
+        return 0.0
+    text = raw.strip()
+    if text == "0":
+        return 0.0
+    match = _PG_DURATION_RE.match(text)
+    if not match:
+        return 0.0
+    value = float(match.group(1))
+    unit = (match.group(2) or "ms").lower()
+    return value * _PG_UNIT_TO_SECONDS.get(unit, 0.001)
+
+
+def _current_statement_timeout_seconds(conn: psycopg.Connection[Any]) -> float:
+    with conn.cursor() as cur:
+        cur.execute("SELECT current_setting('statement_timeout')")
+        row = cur.fetchone()
+    conn.commit()
+    return _parse_pg_timeout_seconds(str(row[0]) if row and row[0] is not None else None)
+
+
+def _has_blocking_reader(
+    conn: psycopg.Connection[Any], layer_str: str, partition_name: str
+) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_locks l
+                WHERE l.database = (
+                    SELECT oid FROM pg_database WHERE datname = current_database()
+                )
+                  AND l.pid <> pg_backend_pid()
+                  AND l.relation IN (to_regclass(%s), to_regclass(%s))
+            ) OR EXISTS (
+                SELECT 1
+                FROM pg_stat_activity a
+                WHERE a.datname = current_database()
+                  AND a.pid <> pg_backend_pid()
+                  AND a.backend_xmin IS NOT NULL
+            )
+            """,
+            (f"public.{layer_str}", f"public.{partition_name}"),
+        )
+        row = cur.fetchone()
+    conn.commit()
+    return bool(row and row[0])
+
+
+def _partition_attach_state(
+    conn: psycopg.Connection[Any], parent_table: str, partition_name: str
+) -> Literal["attached", "pending_detach", "detached"]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT i.inhdetachpending
+            FROM pg_inherits i
+            JOIN pg_class parent ON i.inhparent = parent.oid
+            JOIN pg_class child ON i.inhrelid = child.oid
+            JOIN pg_namespace n ON parent.relnamespace = n.oid
+            WHERE n.nspname = 'public'
+              AND parent.relname = %s
+              AND child.relname = %s
+            """,
+            (parent_table, partition_name),
+        )
+        row = cur.fetchone()
+    if row is None:
+        return "detached"
+    return "pending_detach" if bool(row[0]) else "attached"
+
+
+def detach_live_partition_safely(
+    conn: psycopg.Connection[Any],
+    *,
+    layer_str: str,
+    partition_name: str,
+) -> None:
+    """Detach or finalize a live partition without leaving it stranded in pending-detach."""
+    state = _partition_attach_state(conn, layer_str, partition_name)
+    conn.commit()
+    if state == "detached":
+        return
+
+    if state == "pending_detach":
+        prev_ac = conn.autocommit
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql.SQL("ALTER TABLE public.{} DETACH PARTITION public.{} FINALIZE").format(
+                        sql.Identifier(layer_str), sql.Identifier(partition_name)
+                    )
+                )
+        finally:
+            conn.autocommit = prev_ac
+        return
+
+    stmt_timeout_s = _current_statement_timeout_seconds(conn)
+    if stmt_timeout_s > 0.0:
+        deadline = time.monotonic() + min(stmt_timeout_s * 0.5, 5.0)
+        while _has_blocking_reader(conn, layer_str, partition_name):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Active reader on public.{partition_name} prevented safe DETACH "
+                    f"CONCURRENTLY within statement_timeout ({stmt_timeout_s:.2f}s)"
+                )
+            time.sleep(0.05)
+
+    prev_ac = conn.autocommit
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                sql.SQL("ALTER TABLE public.{} DETACH PARTITION public.{} CONCURRENTLY").format(
+                    sql.Identifier(layer_str), sql.Identifier(partition_name)
+                )
+            )
+    finally:
+        conn.autocommit = prev_ac
+
+
 def ensure_live_partition_reattached(
     conn: psycopg.Connection[Any],
     *,
@@ -262,21 +397,41 @@ def ensure_live_partition_reattached(
     partition_name: str,
     land_code: str,
 ) -> None:
-    """Re-attach an existing live partition if a failure occurred after DETACH CONCURRENTLY."""
-    if _table_exists(conn, "public", partition_name) and not _partition_is_attached(
-        conn, layer_str, partition_name
-    ):
-        with conn.cursor() as cur:
-            cur.execute(
-                sql.SQL(
-                    "ALTER TABLE public.{} ATTACH PARTITION public.{} FOR VALUES IN ({})"
-                ).format(
-                    sql.Identifier(layer_str),
-                    sql.Identifier(partition_name),
-                    sql.Literal(land_code),
-                )
-            )
+    """Ensure a live partition is attached and visible (not detached or pending-detach)."""
+    try:
+        state = _partition_attach_state(conn, layer_str, partition_name)
         conn.commit()
+        if state == "attached":
+            return
+        if state == "pending_detach":
+            prev_ac = conn.autocommit
+            conn.autocommit = True
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        sql.SQL(
+                            "ALTER TABLE public.{} DETACH PARTITION public.{} FINALIZE"
+                        ).format(sql.Identifier(layer_str), sql.Identifier(partition_name))
+                    )
+            finally:
+                conn.autocommit = prev_ac
+            state = _partition_attach_state(conn, layer_str, partition_name)
+            conn.commit()
+
+        if state == "detached" and _table_exists(conn, "public", partition_name):
+            with conn.cursor() as cur:
+                cur.execute(
+                    sql.SQL(
+                        "ALTER TABLE public.{} ATTACH PARTITION public.{} FOR VALUES IN ({})"
+                    ).format(
+                        sql.Identifier(layer_str),
+                        sql.Identifier(partition_name),
+                        sql.Literal(land_code),
+                    )
+                )
+            conn.commit()
+    except psycopg.Error:
+        conn.rollback()
 
 
 def _previous_feature_count(conn: psycopg.Connection[Any], land_code: str, layer: LayerName) -> int:
@@ -296,21 +451,7 @@ def _previous_feature_count(conn: psycopg.Connection[Any], land_code: str, layer
 def _partition_is_attached(
     conn: psycopg.Connection[Any], parent_table: str, partition_name: str
 ) -> bool:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT 1
-            FROM pg_inherits i
-            JOIN pg_class parent ON i.inhparent = parent.oid
-            JOIN pg_class child ON i.inhrelid = child.oid
-            JOIN pg_namespace n ON parent.relnamespace = n.oid
-            WHERE n.nspname = 'public'
-              AND parent.relname = %s
-              AND child.relname = %s
-            """,
-            (parent_table, partition_name),
-        )
-        return cur.fetchone() is not None
+    return _partition_attach_state(conn, parent_table, partition_name) == "attached"
 
 
 def _table_exists(conn: psycopg.Connection[Any], schema: str, table_name: str) -> bool:
@@ -413,7 +554,6 @@ def ingest_rows_into_partition(
     staging_name = f"{layer_str}_{land_code}_{run_short}"
     partition_name = f"{layer_str}_{land_code}"
     old_name = f"{layer_str}_{land_code}_old_{run_short}"
-    detached_live = False
 
     sweep_orphan_old_tables(conn)
     record_run_start(
@@ -468,22 +608,8 @@ def ingest_rows_into_partition(
         if force_fail_before_swap:
             raise RuntimeError("Intentional pre-swap failure injected for isolation verification")
 
-        # 3. Lock-aware DETACH PARTITION CONCURRENTLY (requires autocommit outside tx block)
-        attached = _partition_is_attached(conn, layer_str, partition_name)
-        conn.commit()
-        if attached:
-            prev_autocommit = conn.autocommit
-            conn.autocommit = True
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        sql.SQL(
-                            "ALTER TABLE public.{} DETACH PARTITION public.{} CONCURRENTLY"
-                        ).format(sql.Identifier(layer_str), sql.Identifier(partition_name))
-                    )
-                detached_live = True
-            finally:
-                conn.autocommit = prev_autocommit
+        # 3. Lock-aware DETACH PARTITION CONCURRENTLY (with pending-detach finalize support)
+        detach_live_partition_safely(conn, layer_str=layer_str, partition_name=partition_name)
 
         # 4. Single short transaction: rename old aside -> promote staging -> ATTACH -> update meta
         stand_dates = [r["source_updated_at"] for r in validated_rows if r.get("source_updated_at")]
@@ -575,7 +701,6 @@ def ingest_rows_into_partition(
                 """,
                 (now, len(validated_rows), rows_invalid_fixed, duration_s, effective_run_id),
             )
-        detached_live = False
 
         # 5. Post-commit cleanup of detached old partition
         with conn.cursor() as cur:
@@ -603,13 +728,12 @@ def ingest_rows_into_partition(
             )
         conn.commit()
 
-        if detached_live:
-            ensure_live_partition_reattached(
-                conn,
-                layer_str=layer_str,
-                partition_name=partition_name,
-                land_code=land_code,
-            )
+        ensure_live_partition_reattached(
+            conn,
+            layer_str=layer_str,
+            partition_name=partition_name,
+            land_code=land_code,
+        )
 
         record_run_failure(
             conn,

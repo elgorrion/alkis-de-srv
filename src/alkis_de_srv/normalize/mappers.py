@@ -44,14 +44,18 @@ def _pick(props: dict[str, Any], *keys: str) -> Any:
     return None
 
 
+def _reject_non_scalar(val: Any) -> None:
+    if isinstance(val, (dict, list, tuple, set)):
+        raise PIIViolationError(
+            "Refusing non-scalar upstream attribute value of type "
+            f"{type(val).__name__}"
+        )
+
+
 def _as_str(val: Any) -> str | None:
     if val is None:
         return None
-    if isinstance(val, (dict, list, tuple, set)):
-        raise PIIViolationError(
-            "Refusing to stringify non-scalar upstream attribute value of type "
-            f"{type(val).__name__}"
-        )
+    _reject_non_scalar(val)
     text = str(val).strip()
     return text if text else None
 
@@ -59,7 +63,8 @@ def _as_str(val: Any) -> str | None:
 def _as_float(val: Any) -> float | None:
     if val is None or val == "":
         return None
-    if isinstance(val, (int, float)):
+    _reject_non_scalar(val)
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
         return float(val)
     text = str(val).strip().replace(",", ".")
     try:
@@ -71,7 +76,8 @@ def _as_float(val: Any) -> float | None:
 def _as_int(val: Any) -> int | None:
     if val is None or val == "":
         return None
-    if isinstance(val, int):
+    _reject_non_scalar(val)
+    if isinstance(val, int) and not isinstance(val, bool):
         return val
     try:
         return int(float(str(val).strip()))
@@ -82,6 +88,7 @@ def _as_int(val: Any) -> int | None:
 def _as_date(val: Any) -> date | None:
     if val is None or val == "":
         return None
+    _reject_non_scalar(val)
     if isinstance(val, datetime):
         return val.date()
     if isinstance(val, date):
@@ -111,10 +118,12 @@ def _source_oid(
         "id",
         "idflurst",
     )
-    if oid is not None:
-        return str(oid).strip()
-    if raw_hint:
-        return raw_hint.strip()
+    oid_str = _as_str(oid)
+    if oid_str is not None:
+        return oid_str
+    hint_str = _as_str(raw_hint)
+    if hint_str is not None:
+        return hint_str
     if geom_wkb is not None:
         return f"{fallback_seed}:{hashlib.sha256(geom_wkb).hexdigest()[:16]}"
     return fallback_seed

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -103,22 +104,25 @@ class PIIViolationError(ValueError):
 
 
 def _fold_german(name: str) -> str:
-    return name.lower().replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("ß", "ss")
+    composed = unicodedata.normalize("NFKC", name).lower()
+    return (
+        composed.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("ß", "ss")
+    )
 
 
 def _is_forbidden_key(name: str) -> bool:
     return bool(FORBIDDEN_PII_RE.search(name) or FORBIDDEN_PII_RE.search(_fold_german(name)))
 
 
-def _collect_nested_keys(obj: Any, prefix: str = "") -> list[str]:
-    found: list[str] = []
+def _collect_nested_keys(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
     if isinstance(obj, Mapping):
         for k, v in obj.items():
             key_str = str(k)
             path = f"{prefix}.{key_str}" if prefix else key_str
-            found.append(path)
+            found.append((path, key_str))
             found.extend(_collect_nested_keys(v, prefix=path))
-    elif isinstance(obj, (list, tuple)):
+    elif isinstance(obj, (list, tuple, set)):
         for idx, item in enumerate(obj):
             found.extend(_collect_nested_keys(item, prefix=f"{prefix}[{idx}]"))
     return found
@@ -148,10 +152,8 @@ def assert_no_pii_columns(
 
 def assert_no_pii_payload(properties: Mapping[str, Any]) -> None:
     """Fail-closed recursive scan rejecting forbidden keys at any nesting depth."""
-    all_paths = _collect_nested_keys(properties)
-    pii_hits = sorted(
-        path for path in all_paths if _is_forbidden_key(path.rsplit(".", 1)[-1].split("[", 1)[0])
-    )
+    all_pairs = _collect_nested_keys(properties)
+    pii_hits = sorted(path for path, raw_key in all_pairs if _is_forbidden_key(raw_key))
     if pii_hits:
         raise PIIViolationError(
             f"Zero-PII gate rejected forbidden top-level or nested keys: {pii_hits}"

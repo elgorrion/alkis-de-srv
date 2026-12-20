@@ -117,10 +117,11 @@ def test_full_central_stack_swap_isolation_mvt_oapif_and_bavaria_wmts() -> None:
             row = cur.fetchone()
             assert row is not None and row[0] == 1
             cur.execute(
-                "SELECT count(*) FROM pg_inherits WHERE inhparent = 'public.flurstuecke'::regclass"
+                "SELECT count(*), count(*) FILTER (WHERE inhdetachpending) "
+                "FROM pg_inherits WHERE inhparent = 'public.flurstuecke'::regclass"
             )
             att_row = cur.fetchone()
-            assert att_row is not None and att_row[0] == 16
+            assert att_row == (16, 0)
             cur.execute("SELECT count(*) FROM pg_tables WHERE schemaname = 'staging'")
             stg_row = cur.fetchone()
             assert stg_row is not None and stg_row[0] == 0
@@ -201,6 +202,95 @@ def test_full_central_stack_swap_isolation_mvt_oapif_and_bavaria_wmts() -> None:
             layer_cfg=registry.states["12"].layers[LayerName.FLURSTUECKE],
         )
         assert res_bb.status == "ok" and res_bb.rows_staged == 1
+
+        # 3b (D4): Active reader + statement_timeout preserves partition visibility and allows retry
+        with psycopg.connect(DB_URL) as reader_conn:
+            with reader_conn.cursor() as rcur:
+                rcur.execute("SELECT count(*) FROM public.flurstuecke WHERE land_code = '12'")
+                assert rcur.fetchone() == (1,)
+            with conn.cursor() as wcur:
+                wcur.execute("SET statement_timeout = '1200ms'")
+            conn.commit()
+            with pytest.raises((TimeoutError, psycopg.errors.QueryCanceled)):
+                ingest_rows_into_partition(
+                    conn,
+                    rows=bb_norm.rows,
+                    land_code="12",
+                    layer=LayerName.FLURSTUECKE,
+                    state_cfg=registry.states["12"],
+                    layer_cfg=registry.states["12"].layers[LayerName.FLURSTUECKE],
+                )
+        with conn.cursor() as wcur:
+            wcur.execute("SET statement_timeout = '0'")
+            wcur.execute(
+                "SELECT count(*), count(*) FILTER (WHERE inhdetachpending) "
+                "FROM pg_inherits WHERE inhparent = 'public.flurstuecke'::regclass"
+            )
+            assert wcur.fetchone() == (16, 0)
+            wcur.execute("SELECT count(*) FROM public.flurstuecke WHERE land_code = '12'")
+            assert wcur.fetchone() == (1,)
+        conn.commit()
+        res_bb_retry = ingest_rows_into_partition(
+            conn,
+            rows=bb_norm.rows,
+            land_code="12",
+            layer=LayerName.FLURSTUECKE,
+            state_cfg=registry.states["12"],
+            layer_cfg=registry.states["12"].layers[LayerName.FLURSTUECKE],
+        )
+        assert res_bb_retry.status == "ok" and res_bb_retry.rows_staged == 1
+
+        # 3c (D2): Rejected PII bulk archive is purged from download_cache_dir
+        import tempfile
+        import zipfile
+
+        import numpy as np
+        import pyogrio
+        from shapely import to_wkb
+
+        from alkis_de_srv.normalize import PIIViolationError
+
+        with tempfile.TemporaryDirectory(prefix="alkis_pii_cache_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            bad_gpkg = tmp_path / "bad.gpkg"
+            pyogrio.raw.write(
+                str(bad_gpkg),
+                layer="flurstueck",
+                driver="GPKG",
+                geometry=np.array([to_wkb(box(360000, 5650000, 360020, 5650020))], dtype=object),
+                field_data=[
+                    np.array(["051234001000010000__"], dtype=object),
+                    np.array(["SYNTH_PII_MARK"], dtype=object),
+                ],
+                fields=["flstkennz", "Eigentümer"],
+                geometry_type="Polygon",
+                crs="EPSG:25832",
+            )
+            bad_zip = tmp_path / "bad.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.write(bad_gpkg, arcname="bad.gpkg")
+            bad_zip_bytes = bad_zip.read_bytes()
+
+            def pii_index_handler(request: httpx.Request) -> httpx.Response:
+                if str(request.url).endswith("index.json"):
+                    return httpx.Response(
+                        200,
+                        json={"datasets": [{"files": [{"name": "bad.zip", "size": 1}]}]},
+                    )
+                return httpx.Response(200, content=bad_zip_bytes, headers={"etag": '"bad-1"'})
+
+            cache_root = tmp_path / "cache"
+            with pytest.raises(PIIViolationError):
+                ingest_state_layer(
+                    conn,
+                    land_code="05",
+                    layer=LayerName.FLURSTUECKE,
+                    registry=registry,
+                    settings=AppSettings(download_cache_dir=cache_root),
+                    transport=httpx.MockTransport(pii_index_handler),
+                )
+            remaining = [p for p in cache_root.rglob("*") if p.is_file()]
+            assert remaining == []
 
     with httpx.Client(base_url=GATEWAY_URL, timeout=15.0) as client:
         # 4. Verify MVT protobuf tile at the 25832+25833 border contains BOTH NI ('03') & BB ('12')

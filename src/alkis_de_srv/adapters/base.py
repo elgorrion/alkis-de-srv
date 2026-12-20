@@ -6,6 +6,7 @@ import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -30,6 +31,7 @@ class FetchBatch:
     etag_or_hash: str | None = None
     skipped_unchanged: bool = False
     warnings: list[str] = field(default_factory=list)
+    cached_paths: list[Path] = field(default_factory=list)
 
 
 def resolve_basic_auth(env_pair: tuple[str, str] | None) -> tuple[str, str] | None:

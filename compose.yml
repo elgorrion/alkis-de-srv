@@ -187,6 +187,7 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-alkis}:${POSTGRES_PASSWORD:-alkis_change_me}@db:5432/${POSTGRES_DB:-alkis}
       ENABLED_STATES: ${ENABLED_STATES:-all}
+      VG250_GPKG_PATH: /data/vg250/vg250_by.gpkg
       DOWNLOAD_CACHE_DIR: /data/cache
       ALKIS_BY_WFS_USER: ${ALKIS_BY_WFS_USER:-}
       ALKIS_BY_WFS_PASS: ${ALKIS_BY_WFS_PASS:-}

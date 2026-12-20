@@ -229,3 +229,58 @@ def test_live_proxy_blocks_nested_owner_payload_with_502() -> None:
     assert resp.status_code == 502
     assert "TEST_MARKER" not in resp.text
     assert "Zero-PII" in resp.json()["detail"]
+
+    # Structured feature id and secret key names must never leak into HTTP 502 error body
+    for feature_override in (
+        {"id": {"owner": "SECRET_ID_MARK"}, "properties": {"flstkennz": "051234001000010000__"}},
+        {
+            "id": "DENW_KEY_1",
+            "properties": {"flstkennz": "051234001000010000__", "owner_SECRET_KEY": "VAL"},
+        },
+        {
+            "id": "DENW_OID_1",
+            "properties": {
+                "flstkennz": "051234001000010000__",
+                "oid": {"owner.name": "SECRET_OID_MARK"},
+            },
+        },
+    ):
+        payload = json.dumps(
+            {
+                "type": "FeatureCollection",
+                "numberReturned": 1,
+                "features": [
+                    {
+                        "type": "Feature",
+                        **feature_override,
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [
+                                [
+                                    [360000, 5650000],
+                                    [360025, 5650000],
+                                    [360025, 5650020],
+                                    [360000, 5650020],
+                                    [360000, 5650000],
+                                ]
+                            ],
+                        },
+                    }
+                ],
+            }
+        )
+        c2 = TestClient(
+            create_app(
+                settings=settings,
+                registry=registry,
+                live_transport=httpx.MockTransport(
+                    lambda _r, b=payload: httpx.Response(
+                        200, text=b, headers={"content-type": "application/geo+json"}
+                    )
+                ),
+            )
+        )
+        r2 = c2.get("/v1/live/features/flurstuecke?bbox=360000,5650000,360500,5650500&land_code=05")
+        assert r2.status_code == 502
+        for secret in ("SECRET_ID_MARK", "owner_SECRET_KEY", "SECRET_OID_MARK"):
+            assert secret not in r2.text

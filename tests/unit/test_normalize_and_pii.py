@@ -175,3 +175,80 @@ def test_self_intersecting_bowtie_polygon_is_repaired() -> None:
     assert fixed is not None
     assert fixed.is_valid
     assert fixed.area > 0
+
+
+def test_zero_pii_rejects_decomposed_umlaut_dotted_key_non_scalar_and_structured_id() -> None:
+    import json
+
+    from alkis_de_srv.adapters.wfs import parse_wfs_response
+
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    nw_cfg = registry.states["05"]
+    poly = box(360000, 5650000, 360050, 5650050)
+
+    # NFD decomposed Unicode "Eigentu\u0308mer"
+    with pytest.raises(PIIViolationError):
+        normalize_feature(
+            RawFeature(
+                properties={"oid": {"Eigentu\u0308mer": "X"}, "flstkennz": "051234001000010000__"},
+                geometry=poly,
+                source_crs="EPSG:25832",
+            ),
+            layer=LayerName.FLURSTUECKE,
+            land_code="05",
+            state_cfg=nw_cfg,
+        )
+
+    # Dotted literal key inside oid dict
+    with pytest.raises(PIIViolationError):
+        normalize_feature(
+            RawFeature(
+                properties={"oid": {"owner.name": "MARK"}, "flstkennz": "051234001000010000__"},
+                geometry=poly,
+                source_crs="EPSG:25832",
+            ),
+            layer=LayerName.FLURSTUECKE,
+            land_code="05",
+            state_cfg=nw_cfg,
+        )
+
+    # Non-scalar list-valued area
+    with pytest.raises(PIIViolationError):
+        normalize_feature(
+            RawFeature(
+                properties={"flaeche": [123.0], "flstkennz": "051234001000010000__"},
+                geometry=poly,
+                source_crs="EPSG:25832",
+            ),
+            layer=LayerName.FLURSTUECKE,
+            land_code="05",
+            state_cfg=nw_cfg,
+        )
+
+    # Structured GeoJSON feature id={"owner": "MARK"} rejected at parser level
+    payload = json.dumps(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "id": {"owner": "MARK"},
+                    "properties": {"flstkennz": "051234001000010000__"},
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [
+                            [
+                                [360000, 5650000],
+                                [360020, 5650000],
+                                [360020, 5650020],
+                                [360000, 5650020],
+                                [360000, 5650000],
+                            ]
+                        ],
+                    },
+                }
+            ],
+        }
+    ).encode("utf-8")
+    with pytest.raises(PIIViolationError):
+        parse_wfs_response(payload, default_crs="EPSG:25832", content_type="application/geo+json")

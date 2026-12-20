@@ -21,6 +21,19 @@ from alkis_de_srv.adapters.base import (
 )
 from alkis_de_srv.config import LayerSourceConfig, StateSourceConfig
 from alkis_de_srv.models import LayerName, RawFeature
+from alkis_de_srv.normalize.pii import PIIViolationError
+
+
+def _parse_optional_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        text = val.strip()
+        if text.isdigit():
+            return int(text)
+    return None
 
 
 @dataclass(slots=True)
@@ -109,8 +122,15 @@ def parse_wfs_response(
             geom_obj = feat.get("geometry")
             if not geom_obj:
                 continue
-            props = dict(feat.get("properties") or {})
+            raw_props = feat.get("properties")
+            if raw_props is not None and not isinstance(raw_props, dict):
+                raise PIIViolationError("Refusing non-mapping GeoJSON feature properties")
+            props = dict(raw_props or {})
             fid = feat.get("id")
+            if isinstance(fid, (dict, list, tuple, set)):
+                raise PIIViolationError(
+                    f"Refusing non-scalar GeoJSON feature id of type {type(fid).__name__}"
+                )
             features.append(
                 RawFeature(
                     properties=props,
@@ -120,10 +140,9 @@ def parse_wfs_response(
                     source_oid_hint=str(fid) if fid is not None else None,
                 )
             )
-        matched_raw = payload.get("numberMatched")
-        matched = int(matched_raw) if isinstance(matched_raw, int) else None
-        returned_raw = payload.get("numberReturned")
-        returned = int(returned_raw) if isinstance(returned_raw, int) else len(features)
+        matched = _parse_optional_int(payload.get("numberMatched"))
+        returned_parsed = _parse_optional_int(payload.get("numberReturned"))
+        returned = returned_parsed if returned_parsed is not None else len(features)
         return WfsPage(features=features, number_matched=matched, number_returned=returned)
 
     # GML 3.2 / WFS 2.0 FeatureCollection XML
@@ -247,6 +266,7 @@ class PagedWfsAdapter(SourceAdapter):
                 start_index = 0
                 use_json = self.prefer_json
                 page_num = 0
+                known_matched: int | None = None
                 while self.max_pages is None or page_num < self.max_pages:
                     page_num += 1
                     remaining = (
@@ -284,6 +304,8 @@ class PagedWfsAdapter(SourceAdapter):
                         feature_type=ftype,
                         content_type=resp.headers.get("content-type", ""),
                     )
+                    if page.number_matched is not None:
+                        known_matched = page.number_matched
                     for feat in page.features:
                         yield feat
                         yielded_total += 1
@@ -292,9 +314,15 @@ class PagedWfsAdapter(SourceAdapter):
                     returned = page.number_returned
                     start_index += returned
                     if returned == 0:
+                        if known_matched is not None and start_index < known_matched:
+                            raise AdapterError(
+                                f"WFS paging for {land_code}/{layer} ({ftype}) terminated "
+                                f"prematurely: received {start_index} of {known_matched} "
+                                "matched features"
+                            )
                         break
-                    if page.number_matched is not None:
-                        if start_index >= page.number_matched:
+                    if known_matched is not None:
+                        if start_index >= known_matched:
                             break
                     elif returned < req_count:
                         break

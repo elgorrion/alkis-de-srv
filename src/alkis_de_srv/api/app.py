@@ -498,6 +498,11 @@ def create_app(
                 )
             except BBoxTooLargeError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except PIIViolationError as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Zero-PII gate blocked upstream payload ({code})",
+                ) from exc
             except Exception as exc:
                 raise HTTPException(
                     status_code=502, detail=f"Upstream WFS error ({code}): {exc}"
@@ -514,7 +519,7 @@ def create_app(
             except PIIViolationError as exc:
                 raise HTTPException(
                     status_code=502,
-                    detail=f"Zero-PII gate blocked upstream payload ({code}): {exc}",
+                    detail=f"Zero-PII gate blocked upstream payload ({code})",
                 ) from exc
             for row in norm.rows:
                 geom = row.pop("geom")

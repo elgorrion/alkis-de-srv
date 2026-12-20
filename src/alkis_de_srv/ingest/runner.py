@@ -17,9 +17,9 @@ from alkis_de_srv.ingest.gates import QualityGateError
 from alkis_de_srv.ingest.swap import (
     PartitionSwapResult,
     _build_staging_indexes,
-    _partition_is_attached,
     _previous_feature_count,
     _table_exists,
+    detach_live_partition_safely,
     ensure_live_partition_reattached,
     ingest_rows_into_partition,
     load_reference_boundary,
@@ -28,7 +28,7 @@ from alkis_de_srv.ingest.swap import (
     sweep_orphan_old_tables,
 )
 from alkis_de_srv.models import AdapterKind, CapabilityClass, LayerName, SourceMode
-from alkis_de_srv.normalize import normalize_batch
+from alkis_de_srv.normalize import PIIViolationError, normalize_batch
 
 
 def run_sql_derived_layer(
@@ -52,7 +52,6 @@ def run_sql_derived_layer(
     partition_name = f"{layer_str}_{land_code}"
     old_name = f"{layer_str}_{land_code}_old_{run_short}"
     license_url = registry.license_url_for(state_cfg.license_id)
-    detached_live = False
 
     sweep_orphan_old_tables(conn)
     record_run_start(conn, run_id=run_id, land_code=land_code, layer=layer)
@@ -87,21 +86,7 @@ def run_sql_derived_layer(
             _build_staging_indexes(cur, layer=layer, staging_name=staging_name, land_code=land_code)
         conn.commit()
 
-        attached = _partition_is_attached(conn, layer_str, partition_name)
-        conn.commit()
-        if attached:
-            prev_ac = conn.autocommit
-            conn.autocommit = True
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        sql.SQL(
-                            "ALTER TABLE public.{} DETACH PARTITION public.{} CONCURRENTLY"
-                        ).format(sql.Identifier(layer_str), sql.Identifier(partition_name))
-                    )
-                detached_live = True
-            finally:
-                conn.autocommit = prev_ac
+        detach_live_partition_safely(conn, layer_str=layer_str, partition_name=partition_name)
 
         now = datetime.now(UTC)
         duration_s = time.monotonic() - started
@@ -174,7 +159,6 @@ def run_sql_derived_layer(
                 """,
                 (now, staged_count, duration_s, run_id),
             )
-        detached_live = False
 
         with conn.cursor() as cur:
             cur.execute(sql.SQL("DROP TABLE IF EXISTS public.{}").format(sql.Identifier(old_name)))
@@ -199,13 +183,12 @@ def run_sql_derived_layer(
                 sql.SQL("DROP TABLE IF EXISTS staging.{}").format(sql.Identifier(staging_name))
             )
         conn.commit()
-        if detached_live:
-            ensure_live_partition_reattached(
-                conn,
-                layer_str=layer_str,
-                partition_name=partition_name,
-                land_code=land_code,
-            )
+        ensure_live_partition_reattached(
+            conn,
+            layer_str=layer_str,
+            partition_name=partition_name,
+            land_code=land_code,
+        )
         record_run_failure(
             conn,
             run_id=run_id,
@@ -285,6 +268,7 @@ def ingest_state_layer(
 
     record_run_start(conn, run_id=run_id, land_code=land_code, layer=layer)
 
+    cached_paths_to_purge: list[Any] = []
     try:
         cache_subdir = (
             settings.download_cache_dir / f"{land_code}_{layer}"
@@ -307,6 +291,7 @@ def ingest_state_layer(
             layer_cfg=layer_cfg,
             previous_etag=previous_etag,
         )
+        cached_paths_to_purge = list(batch.cached_paths)
         if batch.skipped_unchanged:
             now = datetime.now(UTC)
             duration_s = time.monotonic() - started
@@ -339,7 +324,15 @@ def ingest_state_layer(
             reference_boundary=ref_boundary,
         )
     except Exception as exc:
+        if isinstance(exc, PIIViolationError):
+            for cached_file in cached_paths_to_purge:
+                cached_file.unlink(missing_ok=True)
         conn.rollback()
+        error_detail = (
+            f"PIIViolationError: Zero-PII gate blocked upstream payload ({land_code}/{layer})"
+            if isinstance(exc, PIIViolationError)
+            else f"{type(exc).__name__}: {exc}"
+        )
         record_run_failure(
             conn,
             run_id=run_id,
@@ -352,7 +345,7 @@ def ingest_state_layer(
             prev_count=prev_count,
             rows_invalid_fixed=0,
             duration_s=time.monotonic() - started,
-            error_detail=f"{type(exc).__name__}: {exc}",
+            error_detail=error_detail,
         )
         raise
 
