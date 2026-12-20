@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -46,6 +47,18 @@ def resolve_basic_auth(env_pair: tuple[str, str] | None) -> tuple[str, str] | No
             f"Missing required environment credentials for BYO source: {user_var} / {pass_var}"
         )
     return user, password
+
+
+def is_ogc_capabilities_ok(resp: httpx.Response) -> bool:
+    """Return True iff OGC GetCapabilities is HTTP 200 XML without an ExceptionReport root."""
+    if resp.status_code != 200:
+        return False
+    try:
+        root = ET.fromstring(resp.content)
+    except ET.ParseError:
+        return False
+    root_local = root.tag.split("}", 1)[-1].lower()
+    return root_local not in ("exceptionreport", "serviceexceptionreport")
 
 
 def build_http_client(

@@ -25,7 +25,7 @@ All entries default to `quarterly` updates with conditional `ETag` / `Last-Modif
 | `07` | Rheinland-Pfalz | `EPSG:25832` | `paged_wfs` | `ave` | `dl-de/by-2-0` |
 | `08` | Baden-Württemberg | `EPSG:25832` | `paged_wfs` | `bw_nora` | `dl-de/by-2-0` |
 | `09` | Bayern | `EPSG:25832` | `raster_proxy` (`open_raster_no_numbers`; 4 other layers open vector) | `by_opendata` | `CC BY 4.0` |
-| `10` | Saarland | `EPSG:25832` | `paged_wfs` | `sl_arcgis` | `dl-de/zero-2-0` |
+| `10` | Saarland | `EPSG:25832` | `paged_wfs` | `sl_arcgis` | `dl-de/by-2-0` |
 | `11` | Berlin | `EPSG:25833` | `paged_wfs` | `be_alkis` | `dl-de/zero-2-0` |
 | `12` | Brandenburg | `EPSG:25833` | `bulk_shp_zip` (18 county ZIPs) | `ave` | `dl-de/by-2-0` |
 | `13` | Mecklenburg-Vorpommern | `EPSG:25833` | `quadtree_wfs` | `ave` | `dl-de/by-2-0` |

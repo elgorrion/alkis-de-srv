@@ -689,3 +689,43 @@ def test_two_level_atom_stac_pagination_and_wfs_probe() -> None:
     assert probe_res["ok"] is True
     assert seen_params[0]["SERVICE"] == "WFS"
     assert seen_params[0]["REQUEST"] == "GetCapabilities"
+
+    # F1: Point-only child ATOM feed never falls back to excluded FlstPunkt links
+    point_only_child = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <link rel="alternate" type="application/gml+xml"
+              href="https://example.org/wfs?Request=GetFeature&amp;StoredQuery_ID=GetFlstPunktByGemeinde"/>
+      </entry>
+    </feed>"""
+    assert (
+        AtomStoredQueryAdapter.parse_atom_links(
+            point_only_child, layer=LayerName.FLURSTUECKE, strict_layer=True
+        )
+        == []
+    )
+    assert (
+        AtomStoredQueryAdapter.parse_atom_links(
+            point_only_child, layer=LayerName.FLURSTUECKE, strict_layer=False
+        )
+        == []
+    )
+
+    # F2: OGC probes reject ExceptionReport after >2048 bytes of leading XML comment (incl. WMS)
+    from alkis_de_srv.ingest.runner import probe_all_sources
+
+    padded_exc = f"<!-- {'x' * 2500} --><ExceptionReport/>".encode()
+    wfs_exc_ad = PagedWfsAdapter(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=padded_exc))
+    )
+    assert (
+        wfs_exc_ad.probe(layer_cfg=registry.states["11"].layers[LayerName.FLURSTUECKE])["ok"]
+        is False
+    )
+    wms_probe = probe_all_sources(
+        registry,
+        states=["09"],
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=padded_exc)),
+    )
+    by_flst_probe = next(r for r in wms_probe if r["layer"] == "flurstuecke")
+    assert by_flst_probe["ok"] is False

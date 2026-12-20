@@ -23,6 +23,7 @@ from alkis_de_srv.adapters.base import (
     FetchBatch,
     SourceAdapter,
     build_http_client,
+    is_ogc_capabilities_ok,
     resolve_basic_auth,
 )
 from alkis_de_srv.adapters.wfs import parse_wfs_response
@@ -541,7 +542,12 @@ class AtomStoredQueryAdapter(SourceAdapter):
         return list(dict.fromkeys(links))
 
     @staticmethod
-    def parse_atom_links(xml_bytes: bytes, *, layer: LayerName | None = None) -> list[str]:
+    def parse_atom_links(
+        xml_bytes: bytes,
+        *,
+        layer: LayerName | None = None,
+        strict_layer: bool = False,
+    ) -> list[str]:
         root = ET.fromstring(xml_bytes)
         links: list[str] = []
         for elem in root.iter():
@@ -571,12 +577,27 @@ class AtomStoredQueryAdapter(SourceAdapter):
         if layer is None or not unique_links:
             return unique_links
         includes, excludes = _ATOM_LAYER_QUERY_HINTS[layer]
+        other_layer_hints = tuple(
+            h
+            for other_layer, (inc, _) in _ATOM_LAYER_QUERY_HINTS.items()
+            if other_layer != layer
+            for h in inc
+        )
         matched = [
             u
             for u in unique_links
             if any(h in u.lower() for h in includes) and not any(ex in u.lower() for ex in excludes)
         ]
-        return matched if matched else unique_links
+        if matched or strict_layer:
+            return matched
+        # Single-level feeds with generic query IDs (e.g. urn:sh:muni1): drop explicit exclusions
+        # and links clearly belonging to other layers, never falling back to excluded queries.
+        return [
+            u
+            for u in unique_links
+            if not any(ex in u.lower() for ex in excludes)
+            and not any(h in u.lower() for h in other_layer_hints)
+        ]
 
     def iter_features(
         self,
@@ -611,7 +632,7 @@ class AtomStoredQueryAdapter(SourceAdapter):
                     child_resp = client.get(child_url)
                     child_resp.raise_for_status()
                     query_links.extend(
-                        self.parse_atom_links(child_resp.content, layer=layer)
+                        self.parse_atom_links(child_resp.content, layer=layer, strict_layer=True)
                     )
                 links = list(dict.fromkeys(query_links))
             else:
@@ -655,12 +676,8 @@ class AtomStoredQueryAdapter(SourceAdapter):
                     layer_cfg.url,
                     params={"SERVICE": "WFS", "VERSION": "2.0.0", "REQUEST": "GetCapabilities"},
                 )
-                ok = (
-                    wfs_resp.status_code == 200
-                    and b"ExceptionReport" not in wfs_resp.content[:2048]
-                )
                 return {
-                    "ok": ok,
+                    "ok": is_ogc_capabilities_ok(wfs_resp),
                     "status_code": wfs_resp.status_code,
                     "url": layer_cfg.url,
                     "feed_url": target_url,

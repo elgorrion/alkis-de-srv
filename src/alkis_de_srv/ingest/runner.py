@@ -12,6 +12,7 @@ import psycopg
 from psycopg import sql
 
 from alkis_de_srv.adapters import SqlDerivedAdapter, create_adapter
+from alkis_de_srv.adapters.base import is_ogc_capabilities_ok
 from alkis_de_srv.config import AppSettings, SourcesRegistry
 from alkis_de_srv.ingest.gates import QualityGateError
 from alkis_de_srv.ingest.swap import (
@@ -399,8 +400,7 @@ def probe_all_sources(
                             params={"SERVICE": "WMS", "REQUEST": "GetCapabilities"},
                         )
                         info = {
-                            "ok": resp.status_code == 200
-                            and b"ServiceExceptionReport" not in resp.content[:2048],
+                            "ok": is_ogc_capabilities_ok(resp),
                             "status_code": resp.status_code,
                             "url": lcfg.url,
                         }

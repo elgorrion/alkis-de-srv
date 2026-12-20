@@ -95,3 +95,23 @@ def test_enabled_states_filtering() -> None:
     assert registry.enabled_state_codes("5, 09, 11") == ["05", "09", "11"]
     with pytest.raises(ValueError, match="Unknown ENABLED_STATES"):
         registry.enabled_state_codes("99")
+
+
+def test_sources_and_licenses_doc_table_matches_sources_yaml() -> None:
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    doc_text = Path("docs/sources-and-licenses.md").read_text(encoding="utf-8")
+    seen_codes: set[str] = set()
+    for line in doc_text.splitlines():
+        if not line.startswith("| `"):
+            continue
+        cells = [c.strip().strip("`") for c in line.strip("|").split("|")]
+        code = cells[0]
+        if code not in registry.states:
+            continue
+        seen_codes.add(code)
+        st = registry.states[code]
+        assert cells[2] == st.native_crs
+        assert cells[3].split(" ", 1)[0].strip("`") == str(st.layers[LayerName.FLURSTUECKE].adapter)
+        assert cells[4] == str(st.schema_mapper)
+        assert cells[5] == st.license_id
+    assert seen_codes == set(ALL_STATE_CODES)

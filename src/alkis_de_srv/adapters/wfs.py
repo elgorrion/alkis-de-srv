@@ -17,6 +17,7 @@ from alkis_de_srv.adapters.base import (
     BBoxTooLargeError,
     SourceAdapter,
     build_http_client,
+    is_ogc_capabilities_ok,
     resolve_basic_auth,
 )
 from alkis_de_srv.config import LayerSourceConfig, StateSourceConfig
@@ -233,8 +234,11 @@ def _probe_wfs_capabilities(
             layer_cfg.url,
             params={"SERVICE": "WFS", "VERSION": "2.0.0", "REQUEST": "GetCapabilities"},
         )
-        ok = resp.status_code == 200 and b"ExceptionReport" not in resp.content[:2048]
-        return {"ok": ok, "status_code": resp.status_code, "url": layer_cfg.url}
+        return {
+            "ok": is_ogc_capabilities_ok(resp),
+            "status_code": resp.status_code,
+            "url": layer_cfg.url,
+        }
 
 
 class PagedWfsAdapter(SourceAdapter):
