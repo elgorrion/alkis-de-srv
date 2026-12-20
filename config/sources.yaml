@@ -59,11 +59,10 @@ states:
         derived_from: https://dienste.gdi-sh.de/SH_OpenGBD/feeds/Atom_SH_ALKIS_vereinf_OpenGBD/Atom_SH_ALKIS_vereinf_OpenGBD.xml
         feature_type: ave:Nutzung
       katasterbezirke:
-        capability: open_vector_full
-        adapter: atom_stored_query
-        url: https://dienste.gdi-sh.de/WFS_SH_ALKIS_vereinf_OpenGBD
-        derived_from: https://dienste.gdi-sh.de/SH_OpenGBD/feeds/Atom_SH_ALKIS_vereinf_OpenGBD/Atom_SH_ALKIS_vereinf_OpenGBD.xml
-        feature_type: ave:KatasterBezirk
+        capability: open_vector_derived
+        adapter: sql_derived
+        derived_from: flurstuecke
+        fallback_source: https://dienste.gdi-sh.de/WFS_SH_ALKIS_vereinf_OpenGBD
       verwaltungseinheiten:
         capability: open_vector_full
         adapter: atom_stored_query
