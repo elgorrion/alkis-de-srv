@@ -273,13 +273,17 @@ def download_to_cache(
     with client.stream("GET", url, headers=req_headers) as resp:
         if resp.status_code == 304:
             with _cache_file_lock(lock_path):
-                if data_path.exists():
-                    if cached_meta.get("etag"):
-                        token = f"etag:{cached_meta['etag']}"
-                    elif cached_meta.get("last_modified"):
-                        token = f"lm:{cached_meta['last_modified']}"
+                if data_path.exists() and meta_path.exists():
+                    try:
+                        current_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    except OSError, ValueError:
+                        return None, None, ""
+                    if current_meta.get("etag"):
+                        token = f"etag:{current_meta['etag']}"
+                    elif current_meta.get("last_modified"):
+                        token = f"lm:{current_meta['last_modified']}"
                     else:
-                        token = f"sha256:{cached_meta.get('sha256', '')}"
+                        token = f"sha256:{current_meta.get('sha256', '')}"
                     return data_path, meta_path, token
             return None, None, ""
 

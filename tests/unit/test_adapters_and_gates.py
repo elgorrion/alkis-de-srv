@@ -1142,3 +1142,37 @@ def test_swap_failure_skips_reattach_before_detach_and_validates_invalid_fixed(
             layer_cfg=lcfg,
             rows_invalid_fixed=-1,
         )
+
+
+def test_download_to_cache_304_reads_latest_metadata_under_lock(tmp_path: Path) -> None:
+    import json
+
+    from alkis_de_srv.adapters.base import download_to_cache
+
+    url = "https://example.org/archive.zip"
+    data_path = tmp_path / "archive.zip"
+    meta_path = tmp_path / "archive.meta.json"
+    data_path.write_bytes(b"payload-A")
+    meta_path.write_text(
+        json.dumps({"url": url, "etag": '"v1"', "last_modified": "", "sha256": "aaa"}),
+        encoding="utf-8",
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.headers.get("If-None-Match") == '"v1"'
+        # Simulate Worker B atomically publishing version B while Worker A awaits HTTP 304
+        data_path.write_bytes(b"payload-B")
+        meta_path.write_text(
+            json.dumps({"url": url, "etag": '"v2"', "last_modified": "", "sha256": "bbb"}),
+            encoding="utf-8",
+        )
+        return httpx.Response(304)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        got_path, got_meta, token = download_to_cache(
+            client, url, cache_dir=tmp_path, filename="archive.zip"
+        )
+    assert got_path == data_path
+    assert got_meta == meta_path
+    assert got_path.read_bytes() == b"payload-B"
+    assert token == 'etag:"v2"'
