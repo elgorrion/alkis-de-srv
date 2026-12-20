@@ -436,21 +436,27 @@ def create_app(
 
         clauses: list[sql.SQL] = []
         params: list[Any] = []
+        effective_land_code = land_code.strip().zfill(2) if land_code else None
         if flstkennz:
+            fk = flstkennz.strip()
             clauses.append(sql.SQL("flstkennz = %s"))
-            params.append(flstkennz.strip())
-        if land_code:
-            clauses.append(sql.SQL("land_code = %s"))
-            params.append(land_code.strip().zfill(2))
+            params.append(fk)
+            if effective_land_code is None and len(fk) >= 2 and fk[:2] in ALL_STATE_CODES:
+                effective_land_code = fk[:2]
         if gemarkung:
             gmk = gemarkung.strip()
             if gmk.isdigit():
                 # Numeric Gemarkung key uses the composite B-tree index directly (avoids Seq Scan).
                 clauses.append(sql.SQL("gemarkung_code = %s"))
                 params.append(gmk)
+                if effective_land_code is None and len(gmk) == 6 and gmk[:2] in ALL_STATE_CODES:
+                    effective_land_code = gmk[:2]
             else:
                 clauses.append(sql.SQL("gemarkung_name ILIKE %s"))
                 params.append(f"%{gmk}%")
+        if effective_land_code:
+            clauses.append(sql.SQL("land_code = %s"))
+            params.append(effective_land_code)
         if zaehler:
             clauses.append(sql.SQL("zaehler = %s"))
             params.append(zaehler.strip())
@@ -461,6 +467,8 @@ def create_app(
         where_sql = sql.SQL(" AND ").join(clauses)
         params.append(limit)
 
+        # Use `ORDER BY flstkennz || ''` so PostgreSQL does not hijack the plan with a full
+        # flstkennz index scan + filter when searching by gemarkung_code on 50M+ parcels.
         query = sql.SQL(
             """
             WITH matched AS (
@@ -469,7 +477,7 @@ def create_app(
                        gemeinde_name, lagebezeichnung, label_pt, geom
                 FROM public.flurstuecke
                 WHERE {where}
-                ORDER BY flstkennz
+                ORDER BY flstkennz || ''
                 LIMIT %s
             )
             SELECT land_code, land_name, flstkennz, gemarkung_code, gemarkung_name,

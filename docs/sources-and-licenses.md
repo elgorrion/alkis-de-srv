@@ -16,10 +16,10 @@ All entries default to `quarterly` updates with conditional `ETag` / `Last-Modif
 
 | Code | State | Native CRS | `flurstuecke` Transport | Schema Mapper | Data License |
 |---|---|---|---|---|---|
-| `01` | Schleswig-Holstein | `EPSG:25832` | `atom_stored_query` (2-level INSPIRE ATOM) | `ave` | `CC BY 4.0` |
+| `01` | Schleswig-Holstein | `EPSG:25832` | `atom_stored_query` (2-level INSPIRE ATOM; `katasterbezirke` via `sql_derived`) | `ave` | `CC BY 4.0` |
 | `02` | Hamburg | `EPSG:25832` | `quadtree_wfs` | `ave` | `dl-de/by-2-0` |
 | `03` | Niedersachsen | `EPSG:25832` | `bulk_gpkg_index` (STAC, 45 counties) | `ave` | `CC BY 4.0` |
-| `04` | Bremen | `EPSG:25832` | `quadtree_wfs` | `hb_ax` | `CC BY 4.0` |
+| `04` | Bremen | `EPSG:25832` | `quadtree_wfs` (`katasterbezirke` via `sql_derived`) | `hb_ax` | `CC BY 4.0` |
 | `05` | Nordrhein-Westfalen | `EPSG:25832` | `bulk_gpkg_index` (53 county ZIPs) | `ave` | `dl-de/zero-2-0` |
 | `06` | Hessen | `EPSG:25832` | `quadtree_wfs` | `ave` | `HVGG Open (zero-equivalent)` |
 | `07` | Rheinland-Pfalz | `EPSG:25832` | `paged_wfs` | `ave` | `dl-de/by-2-0` |

@@ -60,12 +60,19 @@ docker compose --profile ingest run --rm ingestor probe --all
 docker compose --profile ingest run --rm ingestor run --state 05 --state 11
 ```
 
-### Measured Pilot Footprint & 16-State Verification
+### Measured Nationwide Footprint (`central`, 16/16 Federal States)
 
-- **16/16 upstream verification:** All 16 federal states (`01`..`16`) plus BKG `VG250` pass live read-only reachability checks (`alkis-ingest probe --all`, `26/26` endpoints `HTTP 200`), WFS `FeatureType` schema checks (`0` mismatches), and live normalization against official endpoints (`quarterly` default cadence with per-archive `ETag`/`Last-Modified` caching).
-- **Container RAM (`central`, all 6 services):** ~`670 MiB` idle/pilot (`db` `167 MiB`, `pygeoapi` `248 MiB`, `mapproxy` `128 MiB`, `api` `99 MiB`, `martin` `15 MiB`, `caddy` `14 MiB`)
-- **PostGIS storage per feature (incl. PK + GiST/B-tree indexes):** `~0.75 KB` per parcel (`~48–55 GB` extrapolated for all ~65M German parcels), `~0.40 KB` per building footprint (`~24 GB` nationwide)
-- **Serving latency:** MVT `z15` (all 7 sublayers) `54–256 ms` cold / `0.9–1.5 ms` warm; Bavaria WMTS `z16` `~1.8–2.9 s` cold / `1.3 ms` warm (`alpha=0` outside Bavaria)
+- **Full Germany ingestion (`79/79` vector layers + Bavaria raster fallback):** **137,291,509** canonical Zero-PII features across all 16 *Bundesländer* plus official `BKG VG250` state boundaries (`quarterly` default cadence with per-archive `ETag`/`Last-Modified` caching):
+  - `flurstuecke` (15 states + Bavaria `ALKIS®-Parzellarkarte` WMTS): **53,837,704** parcels
+  - `gebaeude` (all 16 states): **53,190,222** buildings
+  - `nutzung` (all 16 states): **29,959,391** land-use polygons
+  - `katasterbezirke` (all 16 states): **290,835** *Gemarkungen* / *Fluren*
+  - `verwaltungseinheiten` (all 16 states): **13,357** administrative units
+- **PostGIS storage (all 80 partitions + PK, GiST, and B-tree indexes):** **`76 GB`** total database size
+- **Serving latency (on full 137.3M-row database):**
+  - MVT `/tiles/mvt_alkis` `z15` (all 7 sublayers): **`178–224 ms`** cold / **`0.9–1.5 ms`** warm
+  - Parcel lookup `/v1/search/parcels`: **`2.1 ms`** by `flstkennz`, **`22.8 ms`** by 6-digit `gemarkung`
+  - Bavaria WMTS/WMS `ALKIS®-Parzellarkarte`: opaque inside Bavaria, `alpha=0` outside Bavaria (`BKG VG250` clip)
 
 ## Documentation
 
