@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import psycopg
@@ -85,6 +85,47 @@ def cmd_ingest_vg250(
     )
 
 
+def _run_state_worker(
+    code: str,
+    layers: list[LayerName],
+    max_archives: int | None,
+    max_features: int | None,
+    deduplicate: bool,
+    force: bool,
+) -> tuple[str, int, list[tuple[bool, str]]]:
+    """Process-isolated ingestion worker for one Bundesland (avoids Python GIL contention)."""
+    settings = AppSettings()
+    registry = load_sources_registry(settings.sources_path, settings.local_sources_path)
+    state_failures = 0
+    messages: list[tuple[bool, str]] = []
+    with psycopg.connect(settings.database_url) as conn:
+        for lyr in layers:
+            try:
+                res = ingest_state_layer(
+                    conn,
+                    land_code=code,
+                    layer=lyr,
+                    registry=registry,
+                    settings=settings,
+                    max_archives=max_archives,
+                    max_features=max_features,
+                    allow_deduplicate=deduplicate,
+                    force=force,
+                )
+                msg = (
+                    f"[{code}/{lyr}] status={res.status} rows={res.rows_staged} "
+                    f"repaired={res.rows_invalid_fixed} duration={res.duration_s:.2f}s"
+                )
+                print(msg, flush=True)
+                messages.append((False, msg))
+            except Exception as exc:
+                state_failures += 1
+                err_msg = f"[{code}/{lyr}] FAILED: {exc}"
+                print(err_msg, file=sys.stderr, flush=True)
+                messages.append((True, err_msg))
+    return code, state_failures, messages
+
+
 @app.command("run")
 def cmd_run(
     state: list[str] = typer.Option(
@@ -130,40 +171,24 @@ def cmd_run(
         c for c in codes if not (schedule_filter and registry.states[c].schedule != schedule_filter)
     ]
 
-    def _run_one_state(code: str) -> int:
-        state_failures = 0
-        with psycopg.connect(settings.database_url) as conn:
-            for lyr in layers:
-                try:
-                    res = ingest_state_layer(
-                        conn,
-                        land_code=code,
-                        layer=lyr,
-                        registry=registry,
-                        settings=settings,
-                        max_archives=max_archives,
-                        max_features=max_features,
-                        allow_deduplicate=deduplicate,
-                        force=force,
-                    )
-                    typer.echo(
-                        f"[{code}/{lyr}] status={res.status} rows={res.rows_staged} "
-                        f"repaired={res.rows_invalid_fixed} duration={res.duration_s:.2f}s"
-                    )
-                except Exception as exc:
-                    state_failures += 1
-                    typer.echo(f"[{code}/{lyr}] FAILED: {exc}", err=True)
-        return state_failures
-
     failures = 0
     if workers <= 1 or len(active_codes) <= 1:
         for code in active_codes:
-            failures += _run_one_state(code)
+            _, st_fail, _ = _run_state_worker(
+                code, layers, max_archives, max_features, deduplicate, force
+            )
+            failures += st_fail
     else:
-        with ThreadPoolExecutor(max_workers=min(workers, len(active_codes))) as pool:
-            futs = [pool.submit(_run_one_state, code) for code in active_codes]
+        with ProcessPoolExecutor(max_workers=min(workers, len(active_codes))) as pool:
+            futs = [
+                pool.submit(
+                    _run_state_worker, code, layers, max_archives, max_features, deduplicate, force
+                )
+                for code in active_codes
+            ]
             for fut in as_completed(futs):
-                failures += fut.result()
+                _, st_fail, _ = fut.result()
+                failures += st_fail
 
     if failures:
         sys.exit(1)

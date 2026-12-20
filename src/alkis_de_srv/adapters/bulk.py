@@ -44,13 +44,27 @@ _LAYER_MATCH_HINTS: dict[LayerName, tuple[str, ...]] = {
     LayerName.VERWALTUNGSEINHEITEN: ("verwaltung", "gemeinde", "kreis", "vg250"),
 }
 
+_LAYER_EXCLUDE_HINTS: dict[LayerName, tuple[str, ...]] = {
+    LayerName.FLURSTUECKE: ("punkt", "nutzung"),
+    LayerName.GEBAEUDE: ("bauwerke_p", "bauwerke_l"),
+    LayerName.NUTZUNG: ("nutzungflurst",),
+    LayerName.KATASTERBEZIRKE: ("flurst",),
+    LayerName.VERWALTUNGSEINHEITEN: (),
+}
+
+
+def _name_matches_layer(name: str, target_layer: LayerName) -> bool:
+    low = name.lower()
+    hints = _LAYER_MATCH_HINTS[target_layer]
+    excludes = _LAYER_EXCLUDE_HINTS[target_layer]
+    return any(h in low for h in hints) and not any(ex in low for ex in excludes)
+
 
 def _select_ogr_layers(path: Path, target_layer: LayerName) -> list[str]:
     available = [str(row[0]) for row in pyogrio.list_layers(path)]
     if len(available) <= 1:
         return available
-    hints = _LAYER_MATCH_HINTS[target_layer]
-    matched = [name for name in available if any(h in name.lower() for h in hints)]
+    matched = [name for name in available if _name_matches_layer(name, target_layer)]
     return matched if matched else available
 
 
@@ -131,6 +145,10 @@ def read_zip_archive(
             for p in tmp.rglob("*")
             if p.is_file() and p.suffix.lower() in (".gpkg", ".shp", ".gml", ".geojson")
         )
+        if len(candidates) > 1:
+            filtered = [p for p in candidates if _name_matches_layer(p.stem, target_layer)]
+            if filtered:
+                candidates = filtered
         emitted = 0
         for candidate in candidates:
             remaining = (max_features - emitted) if max_features is not None else None
