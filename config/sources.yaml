@@ -63,13 +63,13 @@ states:
         adapter: atom_stored_query
         url: https://dienste.gdi-sh.de/WFS_SH_ALKIS_vereinf_OpenGBD
         derived_from: https://dienste.gdi-sh.de/SH_OpenGBD/feeds/Atom_SH_ALKIS_vereinf_OpenGBD/Atom_SH_ALKIS_vereinf_OpenGBD.xml
-        feature_type: ave:Katasterbezirk
+        feature_type: ave:KatasterBezirk
       verwaltungseinheiten:
         capability: open_vector_full
         adapter: atom_stored_query
         url: https://dienste.gdi-sh.de/WFS_SH_ALKIS_vereinf_OpenGBD
         derived_from: https://dienste.gdi-sh.de/SH_OpenGBD/feeds/Atom_SH_ALKIS_vereinf_OpenGBD/Atom_SH_ALKIS_vereinf_OpenGBD.xml
-        feature_type: ave:Verwaltungseinheit
+        feature_type: ave:VerwaltungsEinheit
 
   "02":
     name: Hamburg
@@ -106,14 +106,14 @@ states:
         capability: open_vector_full
         adapter: quadtree_wfs
         url: https://geodienste.hamburg.de/WFS_HH_ALKIS_vereinfacht
-        feature_type: ave:Katasterbezirk
+        feature_type: ave:KatasterBezirk
         paging: false
         count_default: null
       verwaltungseinheiten:
         capability: open_vector_full
         adapter: quadtree_wfs
         url: https://geodienste.hamburg.de/WFS_HH_ALKIS_vereinfacht
-        feature_type: ave:Verwaltungseinheit
+        feature_type: ave:VerwaltungsEinheit
         paging: false
         count_default: null
 
@@ -156,7 +156,7 @@ states:
         adapter: bulk_gpkg_index
         url: https://alkis.stac.lgln.niedersachsen.de/collections/alkis-landkreise/items
         fallback_source: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkis_wfs_einfach
-        feature_type: ave:Katasterbezirk
+        feature_type: ave:KatasterBezirk
         paging: false
         count_default: 10000
       verwaltungseinheiten:
@@ -164,7 +164,7 @@ states:
         adapter: bulk_gpkg_index
         url: https://alkis.stac.lgln.niedersachsen.de/collections/alkis-verwaltungseinheiten/items
         fallback_source: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkis_wfs_einfach
-        feature_type: ave:Verwaltungseinheit
+        feature_type: ave:VerwaltungsEinheit
         paging: false
         count_default: 10000
 
@@ -196,10 +196,17 @@ states:
         capability: open_vector_full
         adapter: quadtree_wfs
         url: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkishb_wfs_sf
-        feature_type: adv:AX_TatsaechlicheNutzung
+        feature_type: >-
+          adv:AX_Wohnbauflaeche,adv:AX_IndustrieUndGewerbeflaeche,adv:AX_Halde,
+          adv:AX_Bergbaubetrieb,adv:AX_TagebauGrubeSteinbruch,
+          adv:AX_FlaecheGemischterNutzung,adv:AX_FlaecheBesondererFunktionalerPraegung,
+          adv:AX_SportFreizeitUndErholungsflaeche,adv:AX_Friedhof,
+          adv:AX_Strassenverkehr,adv:AX_Platz,adv:AX_Bahnverkehr,adv:AX_Flugverkehr,
+          adv:AX_Schiffsverkehr,adv:AX_Landwirtschaft,adv:AX_Wald,adv:AX_Gehoelz,
+          adv:AX_Heide,adv:AX_Moor,adv:AX_Sumpf,adv:AX_UnlandVegetationsloseFlaeche,
+          adv:AX_Fliessgewaesser,adv:AX_Hafenbecken,adv:AX_StehendesGewaesser,adv:AX_Meer
         paging: false
         count_default: null
-        verification_note: Confirm exact adv:AX_* land-use feature type list from live GetCapabilities before full HB ingest.
       katasterbezirke:
         capability: open_vector_full
         adapter: quadtree_wfs
@@ -251,14 +258,14 @@ states:
         adapter: bulk_gpkg_index
         url: https://www.opengeodata.nrw.de/produkte/geobasis/lk/akt/gru_vereinfacht_gpkg/index.json
         fallback_source: https://www.wfs.nrw.de/geobasis/wfs_nw_alkis_vereinfacht
-        feature_type: ave:Katasterbezirk
+        feature_type: ave:KatasterBezirk
         paging: false
       verwaltungseinheiten:
         capability: open_vector_full
         adapter: bulk_gpkg_index
         url: https://www.opengeodata.nrw.de/produkte/geobasis/lk/akt/gru_vereinfacht_gpkg/index.json
         fallback_source: https://www.wfs.nrw.de/geobasis/wfs_nw_alkis_vereinfacht
-        feature_type: ave:Verwaltungseinheit
+        feature_type: ave:VerwaltungsEinheit
         paging: false
 
   "06":
@@ -296,14 +303,14 @@ states:
         capability: open_vector_full
         adapter: quadtree_wfs
         url: https://www.gds.hessen.de/wfs2/aaa-suite/cgi-bin/alkis/vereinf/wfs
-        feature_type: ave:Katasterbezirk
+        feature_type: ave:KatasterBezirk
         paging: false
         count_default: 100000
       verwaltungseinheiten:
         capability: open_vector_full
         adapter: quadtree_wfs
         url: https://www.gds.hessen.de/wfs2/aaa-suite/cgi-bin/alkis/vereinf/wfs
-        feature_type: ave:Verwaltungseinheit
+        feature_type: ave:VerwaltungsEinheit
         paging: false
         count_default: 100000
 
@@ -344,13 +351,12 @@ states:
         url: https://geo5.service24.rlp.de/wfs/verwaltungsgrenzen_rp.fcgi
         feature_type: "vermkv:gemarkungen_rlp,vermkv:fluren_rlp"
         paging: true
-        verification_note: Confirm separate RLP WFS carrying vermkv:gemarkungen_rlp / vermkv:fluren_rlp before production ingest.
       verwaltungseinheiten:
         capability: open_vector_full
         adapter: quadtree_wfs
         url: https://geo5.service24.rlp.de/wfs/verwaltungsgrenzen_rp.fcgi
         fallback_source: bkg_vg250
-        feature_type: vermkv:gemeinden_rlp
+        feature_type: "vermkv:gemeinde_rlp,vermkv:landkreise_rlp,vermkv:landesgrenze_rlp"
 
   "08":
     name: Baden-Württemberg
@@ -584,7 +590,7 @@ states:
         adapter: bulk_shp_zip
         url: https://data.geobasis-bb.de/geobasis/daten/alkis/Vektordaten/shape/
         fallback_source: https://isk.geobasis-bb.de/ows/alkis_vereinf_wfs
-        feature_type: ave:Katasterbezirk
+        feature_type: ave:KatasterBezirk
         paging: false
         count_default: 100000
       verwaltungseinheiten:
@@ -592,7 +598,7 @@ states:
         adapter: bulk_shp_zip
         url: https://data.geobasis-bb.de/geobasis/daten/alkis/Vektordaten/shape/
         fallback_source: https://isk.geobasis-bb.de/ows/alkis_vereinf_wfs
-        feature_type: ave:Verwaltungseinheit
+        feature_type: ave:VerwaltungsEinheit
         paging: false
         count_default: 100000
 
@@ -631,14 +637,14 @@ states:
         capability: open_vector_full
         adapter: quadtree_wfs
         url: https://www.geodaten-mv.de/dienste/alkis_wfs_einfach
-        feature_type: ave:Katasterbezirk
+        feature_type: ave:KatasterBezirk
         paging: false
         count_default: 30000
       verwaltungseinheiten:
         capability: open_vector_full
         adapter: quadtree_wfs
         url: https://www.geodaten-mv.de/dienste/alkis_wfs_einfach
-        feature_type: ave:Verwaltungseinheit
+        feature_type: ave:VerwaltungsEinheit
         paging: false
         count_default: 30000
 
@@ -677,14 +683,14 @@ states:
         capability: open_vector_full
         adapter: quadtree_wfs
         url: https://geodienste.sachsen.de/aaa/public_alkis/vereinf/wfs
-        feature_type: ave:Katasterbezirk
+        feature_type: ave:KatasterBezirk
         paging: false
         count_default: 20000
       verwaltungseinheiten:
         capability: open_vector_full
         adapter: quadtree_wfs
         url: https://geodienste.sachsen.de/aaa/public_alkis/vereinf/wfs
-        feature_type: ave:Verwaltungseinheit
+        feature_type: ave:VerwaltungsEinheit
         paging: false
         count_default: 20000
 
@@ -694,8 +700,7 @@ states:
     native_crs: EPSG:25832
     schedule: quarterly
     license_id: "dl-de/by-2-0"
-    attribution: "© GeoBasis-DE / LVermGeo LSA (<YYYY>)"
-    verification_note: Verify exact verbatim Quellenvermerk on lvermgeo.sachsen-anhalt.de before public release.
+    attribution: "© GeoBasis-DE / LVermGeo ST (<YYYY>), dl-de/by-2-0"
     schema_mapper: ave
     bbox_25832: [600000, 5645000, 795000, 5885000]
     layers:
@@ -766,13 +771,13 @@ states:
         capability: open_vector_full
         adapter: quadtree_wfs
         url: https://www.geoproxy.geoportal-th.de/geoproxy/services/adv_alkis_wfs
-        feature_type: ave:Katasterbezirk
+        feature_type: ave:KatasterBezirk
         paging: false
         count_default: 25000
       verwaltungseinheiten:
         capability: open_vector_full
         adapter: quadtree_wfs
         url: https://www.geoproxy.geoportal-th.de/geoproxy/services/adv_alkis_wfs
-        feature_type: ave:Verwaltungseinheit
+        feature_type: ave:VerwaltungsEinheit
         paging: false
         count_default: 25000

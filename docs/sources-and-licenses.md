@@ -10,6 +10,30 @@ GET /v1/attributions?bbox=<minx>,<miny>,<maxx>,<maxy>&crs=EPSG:25832
 
 This repository ships code, SQL schemas, configuration, styles, and synthetic test fixtures only (Apache-2.0). No official German geodata is bundled in Git or Docker images.
 
+## Summary of Configured Sources (16 States + BKG VG250)
+
+All entries default to `quarterly` updates with conditional `ETag` / `Last-Modified` caching. Canonical URLs, feature types, and exact attribution templates live in [config/sources.yaml](../config/sources.yaml).
+
+| Code | State | Native CRS | `flurstuecke` Transport | Schema Mapper | Data License |
+|---|---|---|---|---|---|
+| `01` | Schleswig-Holstein | `EPSG:25832` | `atom_stored_query` (2-level INSPIRE ATOM) | `ave` | `CC BY 4.0` |
+| `02` | Hamburg | `EPSG:25832` | `quadtree_wfs` | `ave` | `dl-de/by-2-0` |
+| `03` | Niedersachsen | `EPSG:25832` | `bulk_gpkg_index` (STAC, 45 counties) | `ave` | `CC BY 4.0` |
+| `04` | Bremen | `EPSG:25832` | `quadtree_wfs` | `hb_ax` | `CC BY 4.0` |
+| `05` | Nordrhein-Westfalen | `EPSG:25832` | `bulk_gpkg_index` (53 county ZIPs) | `ave` | `dl-de/zero-2-0` |
+| `06` | Hessen | `EPSG:25832` | `quadtree_wfs` | `ave` | `HVGG Open (zero-equivalent)` |
+| `07` | Rheinland-Pfalz | `EPSG:25832` | `paged_wfs` | `ave` | `dl-de/by-2-0` |
+| `08` | Baden-Württemberg | `EPSG:25832` | `paged_wfs` | `bw_nora` | `dl-de/by-2-0` |
+| `09` | Bayern | `EPSG:25832` | `raster_proxy` (`open_raster_no_numbers`; 4 other layers open vector) | `by_opendata` | `CC BY 4.0` |
+| `10` | Saarland | `EPSG:25832` | `paged_wfs` | `sl_arcgis` | `dl-de/zero-2-0` |
+| `11` | Berlin | `EPSG:25833` | `paged_wfs` | `be_alkis` | `dl-de/zero-2-0` |
+| `12` | Brandenburg | `EPSG:25833` | `bulk_shp_zip` (18 county ZIPs) | `ave` | `dl-de/by-2-0` |
+| `13` | Mecklenburg-Vorpommern | `EPSG:25833` | `quadtree_wfs` | `ave` | `dl-de/by-2-0` |
+| `14` | Sachsen | `EPSG:25833` | `quadtree_wfs` | `ave` | `dl-de/by-2-0` |
+| `15` | Sachsen-Anhalt | `EPSG:25832` | `quadtree_wfs` (`katasterbezirke` via `sql_derived`) | `ave` | `dl-de/by-2-0` |
+| `16` | Thüringen | `EPSG:25832` | `quadtree_wfs` | `ave` | `CC BY 4.0` |
+| — | BKG `VG250` | `EPSG:25832` | `bulk_gpkg_index` (base boundaries & Bavaria clip) | `bkg_vg250` | `dl-de/by-2-0` |
+
 ## Bavaria (`09`) Honesty & BYO Licensed Override
 
 - **Open Data vector layers (`CC BY 4.0`):** `gebaeude` (*Hausumringe*), `nutzung` (*Tatsächliche Nutzung*), `katasterbezirke`, and `verwaltungseinheiten` are ingested directly from official Bavarian Open Data downloads.

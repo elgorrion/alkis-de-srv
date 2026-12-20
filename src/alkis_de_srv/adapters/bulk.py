@@ -150,14 +150,20 @@ def discover_bulk_urls(
 
         data = json.loads(text)
         urls: list[str] = []
-        # STAC FeatureCollection (Niedersachsen)
+        # STAC FeatureCollection (Niedersachsen): pick one preferred archive asset per item
         if isinstance(data, dict) and "features" in data:
             for feat in data.get("features", []):
                 assets = feat.get("assets") or {}
-                for asset in assets.values():
-                    href = asset.get("href")
-                    if isinstance(href, str) and href.lower().endswith((".zip", ".gpkg")):
-                        urls.append(urljoin(index_url, href))
+                candidates = [
+                    urljoin(index_url, asset["href"])
+                    for asset in assets.values()
+                    if isinstance(asset.get("href"), str)
+                    and asset["href"].lower().endswith((".gpkg", ".zip"))
+                ]
+                if not candidates:
+                    continue
+                gpkg_first = [u for u in candidates if u.lower().endswith(".gpkg")]
+                urls.append(gpkg_first[0] if gpkg_first else candidates[0])
         # NRW index.json: datasets -> files -> name (sort smallest-first when size is present)
         elif isinstance(data, dict) and "datasets" in data:
             sized_urls: list[tuple[int, str]] = []
@@ -335,12 +341,17 @@ class BulkGpkgIndexAdapter(SourceAdapter):
                 )
                 return FetchBatch(features=features, etag_or_hash=token)
 
-            idx_resp = client.get(layer_cfg.url)
-            idx_resp.raise_for_status()
-
-            urls = discover_bulk_urls(
-                layer_cfg.url, idx_resp.content, idx_resp.headers.get("content-type", "")
-            )
+            urls: list[str] = []
+            seen_index_pages: set[str] = set()
+            next_index_url: str | None = layer_cfg.url
+            while next_index_url and next_index_url not in seen_index_pages:
+                seen_index_pages.add(next_index_url)
+                idx_resp = client.get(next_index_url)
+                idx_resp.raise_for_status()
+                ct = idx_resp.headers.get("content-type", "")
+                urls.extend(discover_bulk_urls(next_index_url, idx_resp.content, ct))
+                next_index_url = self._next_stac_page_url(next_index_url, idx_resp.content, ct)
+            urls = list(dict.fromkeys(urls))
             if not urls:
                 raise AdapterError(
                     f"Bulk index at {layer_cfg.url} returned 0 archive URLs for {land_code}/{layer}"
@@ -413,6 +424,23 @@ class BulkGpkgIndexAdapter(SourceAdapter):
                 features=features, etag_or_hash=combined_etag, cached_paths=cached_paths
             )
 
+    @staticmethod
+    def _next_stac_page_url(current_url: str, content: bytes, content_type: str) -> str | None:
+        if "json" not in content_type.lower() and not content.lstrip().startswith(b"{"):
+            return None
+        try:
+            data = json.loads(content.decode("utf-8", errors="replace"))
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or "features" not in data:
+            return None
+        for link in data.get("links") or []:
+            if isinstance(link, dict) and link.get("rel") == "next":
+                href = link.get("href")
+                if isinstance(href, str) and href:
+                    return urljoin(current_url, href)
+        return None
+
     def _collect_bounded(self, stream: Iterator[RawFeature]) -> list[RawFeature]:
         if self.max_features is None:
             return list(stream)
@@ -472,11 +500,48 @@ class BulkShpZipAdapter(BulkGpkgIndexAdapter):
     """Streams Shapefile ZIPs from directory listings, Bavaria KML index, or direct ZIP URL."""
 
 
+_ATOM_LAYER_QUERY_HINTS: dict[LayerName, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    LayerName.FLURSTUECKE: (("getflstbygemeinde", "flurstueck"), ("flstpunkt", "nutzungflurst")),
+    LayerName.GEBAEUDE: (("getgebbygemeinde", "gebaeude"), ()),
+    LayerName.NUTZUNG: (("getnutzungfromgem", "nutzung"), ("nutzungflurst",)),
+    LayerName.KATASTERBEZIRKE: (("getkatasterbezirk", "katasterbezirk"), ()),
+    LayerName.VERWALTUNGSEINHEITEN: (("getverwaltungseinheit", "verwaltungseinheit"), ()),
+}
+
+
 class AtomStoredQueryAdapter(SourceAdapter):
-    """Parses OGC Predefined ATOM feed (Schleswig-Holstein) and fetches municipality WFS slices."""
+    """Parses 1- or 2-level OGC Predefined ATOM feeds (e.g. SH) and fetches StoredQuery slices."""
+
+    def __init__(
+        self,
+        *,
+        max_archives: int | None = None,
+        max_features: int | None = None,
+        timeout_s: float = 60.0,
+        user_agent: str = "alkis-de-srv/0.1.0",
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        super().__init__(timeout_s=timeout_s, user_agent=user_agent, transport=transport)
+        self.max_archives = max_archives
+        self.max_features = max_features
 
     @staticmethod
-    def parse_atom_links(xml_bytes: bytes) -> list[str]:
+    def parse_child_feed_links(xml_bytes: bytes) -> list[str]:
+        """Extract child dataset ATOM feed URLs (rel='alternate', type='application/atom+xml')."""
+        root = ET.fromstring(xml_bytes)
+        links: list[str] = []
+        for elem in root.iter():
+            if elem.tag.split("}", 1)[-1].lower() != "link":
+                continue
+            href = elem.attrib.get("href")
+            rel = elem.attrib.get("rel", "").lower()
+            ltype = elem.attrib.get("type", "").lower()
+            if href and rel == "alternate" and "atom+xml" in ltype:
+                links.append(href)
+        return list(dict.fromkeys(links))
+
+    @staticmethod
+    def parse_atom_links(xml_bytes: bytes, *, layer: LayerName | None = None) -> list[str]:
         root = ET.fromstring(xml_bytes)
         links: list[str] = []
         for elem in root.iter():
@@ -495,9 +560,23 @@ class AtomStoredQueryAdapter(SourceAdapter):
                 tag = elem.tag.split("}", 1)[-1].lower()
                 if tag == "link" and elem.attrib.get("href"):
                     href = elem.attrib["href"]
-                    if href.startswith("http") and not href.endswith(".xml"):
+                    rel = elem.attrib.get("rel", "").lower()
+                    if (
+                        rel in ("alternate", "section", "enclosure")
+                        and href.startswith("http")
+                        and not href.endswith(".xml")
+                    ):
                         links.append(href)
-        return list(dict.fromkeys(links))
+        unique_links = list(dict.fromkeys(links))
+        if layer is None or not unique_links:
+            return unique_links
+        includes, excludes = _ATOM_LAYER_QUERY_HINTS[layer]
+        matched = [
+            u
+            for u in unique_links
+            if any(h in u.lower() for h in includes) and not any(ex in u.lower() for ex in excludes)
+        ]
+        return matched if matched else unique_links
 
     def iter_features(
         self,
@@ -523,7 +602,24 @@ class AtomStoredQueryAdapter(SourceAdapter):
         ) as client:
             feed_resp = client.get(feed_url)
             feed_resp.raise_for_status()
-            links = self.parse_atom_links(feed_resp.content)
+            child_feeds = self.parse_child_feed_links(feed_resp.content)
+            if child_feeds:
+                if self.max_archives is not None:
+                    child_feeds = child_feeds[: self.max_archives]
+                query_links: list[str] = []
+                for child_url in child_feeds:
+                    child_resp = client.get(child_url)
+                    child_resp.raise_for_status()
+                    query_links.extend(
+                        self.parse_atom_links(child_resp.content, layer=layer)
+                    )
+                links = list(dict.fromkeys(query_links))
+            else:
+                links = self.parse_atom_links(feed_resp.content, layer=layer)
+                if self.max_archives is not None:
+                    links = links[: self.max_archives]
+
+            emitted = 0
             for link in links:
                 resp = client.get(link)
                 resp.raise_for_status()
@@ -533,7 +629,43 @@ class AtomStoredQueryAdapter(SourceAdapter):
                     feature_type=layer_cfg.feature_type,
                     content_type=resp.headers.get("content-type", ""),
                 )
-                yield from page.features
+                for feat in page.features:
+                    yield feat
+                    emitted += 1
+                    if self.max_features is not None and emitted >= self.max_features:
+                        return
+
+    def probe(self, *, layer_cfg: LayerSourceConfig) -> dict[str, Any]:
+        target_url = layer_cfg.derived_from or layer_cfg.url
+        if not target_url:
+            return {"ok": False, "detail": "No URL configured"}
+        auth = resolve_basic_auth(layer_cfg.env_basic_auth) if layer_cfg.env_basic_auth else None
+        with build_http_client(
+            timeout_s=self.timeout_s,
+            user_agent=self.user_agent,
+            auth=auth,
+            transport=self.transport,
+        ) as client:
+            feed_resp = client.head(target_url)
+            if feed_resp.status_code >= 400:
+                feed_resp = client.get(target_url)
+            ok = feed_resp.status_code == 200
+            if ok and layer_cfg.url and layer_cfg.url != target_url:
+                wfs_resp = client.get(
+                    layer_cfg.url,
+                    params={"SERVICE": "WFS", "VERSION": "2.0.0", "REQUEST": "GetCapabilities"},
+                )
+                ok = (
+                    wfs_resp.status_code == 200
+                    and b"ExceptionReport" not in wfs_resp.content[:2048]
+                )
+                return {
+                    "ok": ok,
+                    "status_code": wfs_resp.status_code,
+                    "url": layer_cfg.url,
+                    "feed_url": target_url,
+                }
+            return {"ok": ok, "status_code": feed_resp.status_code, "url": target_url}
 
 
 class LocalOgrAdapter(SourceAdapter):

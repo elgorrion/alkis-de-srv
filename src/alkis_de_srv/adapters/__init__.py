@@ -77,7 +77,11 @@ def create_adapter(
         )
     if kind == AdapterKind.ATOM_STORED_QUERY:
         return AtomStoredQueryAdapter(
-            timeout_s=timeout_s, user_agent=user_agent, transport=transport
+            max_archives=max_archives,
+            max_features=max_features,
+            timeout_s=timeout_s,
+            user_agent=user_agent,
+            transport=transport,
         )
     if kind == AdapterKind.PAGED_WFS:
         return PagedWfsAdapter(

@@ -217,6 +217,26 @@ def _feature_dedup_key(feat: RawFeature) -> str:
     return f"{feat.feature_type}:geom:{feat.geometry.wkb_hex[:32]}"
 
 
+def _probe_wfs_capabilities(
+    adapter: SourceAdapter, *, layer_cfg: LayerSourceConfig
+) -> dict[str, Any]:
+    if not layer_cfg.url:
+        return {"ok": False, "detail": "No URL configured"}
+    auth = resolve_basic_auth(layer_cfg.env_basic_auth) if layer_cfg.env_basic_auth else None
+    with build_http_client(
+        timeout_s=adapter.timeout_s,
+        user_agent=adapter.user_agent,
+        auth=auth,
+        transport=adapter.transport,
+    ) as client:
+        resp = client.get(
+            layer_cfg.url,
+            params={"SERVICE": "WFS", "VERSION": "2.0.0", "REQUEST": "GetCapabilities"},
+        )
+        ok = resp.status_code == 200 and b"ExceptionReport" not in resp.content[:2048]
+        return {"ok": ok, "status_code": resp.status_code, "url": layer_cfg.url}
+
+
 class PagedWfsAdapter(SourceAdapter):
     """WFS 2.0 adapter using native startIndex + count pagination (ImplementsResultPaging=TRUE)."""
 
@@ -326,6 +346,9 @@ class PagedWfsAdapter(SourceAdapter):
                             break
                     elif returned < req_count:
                         break
+
+    def probe(self, *, layer_cfg: LayerSourceConfig) -> dict[str, Any]:
+        return _probe_wfs_capabilities(self, layer_cfg=layer_cfg)
 
 
 class QuadtreeWfsAdapter(SourceAdapter):
@@ -450,6 +473,9 @@ class QuadtreeWfsAdapter(SourceAdapter):
                             if key not in seen_keys:
                                 seen_keys.add(key)
                                 yield feat
+
+    def probe(self, *, layer_cfg: LayerSourceConfig) -> dict[str, Any]:
+        return _probe_wfs_capabilities(self, layer_cfg=layer_cfg)
 
 
 class LiveWfsProxyAdapter(SourceAdapter):

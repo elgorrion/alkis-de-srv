@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 import uuid
@@ -257,6 +258,7 @@ def record_run_failure(
 
 
 _PG_DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(ms|s|min|h|d)?$", re.IGNORECASE)
+_LOGGER = logging.getLogger(__name__)
 _PG_UNIT_TO_SECONDS = {
     "ms": 0.001,
     "s": 1.0,
@@ -396,13 +398,16 @@ def ensure_live_partition_reattached(
     layer_str: str,
     partition_name: str,
     land_code: str,
-) -> None:
-    """Ensure a live partition is attached and visible (not detached or pending-detach)."""
+) -> str | None:
+    """Ensure a live partition is attached and visible (not detached or pending-detach).
+
+    Returns a diagnostic string if a secondary database error prevents immediate reattachment.
+    """
     try:
         state = _partition_attach_state(conn, layer_str, partition_name)
         conn.commit()
         if state == "attached":
-            return
+            return None
         if state == "pending_detach":
             prev_ac = conn.autocommit
             conn.autocommit = True
@@ -430,8 +435,12 @@ def ensure_live_partition_reattached(
                     )
                 )
             conn.commit()
-    except psycopg.Error:
+        return None
+    except psycopg.Error as rec_exc:
         conn.rollback()
+        diag = f"partition recovery error ({type(rec_exc).__name__}: {rec_exc})"
+        _LOGGER.warning("Failed to reattach public.%s: %s", partition_name, diag)
+        return diag
 
 
 def _previous_feature_count(conn: psycopg.Connection[Any], land_code: str, layer: LayerName) -> int:
@@ -728,12 +737,14 @@ def ingest_rows_into_partition(
             )
         conn.commit()
 
-        ensure_live_partition_reattached(
+        recovery_diag = ensure_live_partition_reattached(
             conn,
             layer_str=layer_str,
             partition_name=partition_name,
             land_code=land_code,
         )
+        if recovery_diag:
+            err_msg = f"{err_msg}; {recovery_diag}"
 
         record_run_failure(
             conn,

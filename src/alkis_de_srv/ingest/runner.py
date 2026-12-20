@@ -183,12 +183,14 @@ def run_sql_derived_layer(
                 sql.SQL("DROP TABLE IF EXISTS staging.{}").format(sql.Identifier(staging_name))
             )
         conn.commit()
-        ensure_live_partition_reattached(
+        recovery_diag = ensure_live_partition_reattached(
             conn,
             layer_str=layer_str,
             partition_name=partition_name,
             land_code=land_code,
         )
+        if recovery_diag:
+            err_msg = f"{err_msg}; {recovery_diag}"
         record_run_failure(
             conn,
             run_id=run_id,
@@ -388,14 +390,23 @@ def probe_all_sources(
                 continue
             seen_urls.add(lcfg.url)
             try:
-                adapter = (
-                    create_adapter(lcfg.adapter, timeout_s=timeout_s, transport=transport)
-                    if lcfg.adapter != AdapterKind.RASTER_PROXY
-                    else create_adapter(
-                        AdapterKind.BULK_GPKG_INDEX, timeout_s=timeout_s, transport=transport
-                    )
-                )
-                info = adapter.probe(layer_cfg=lcfg)
+                if lcfg.adapter == AdapterKind.RASTER_PROXY:
+                    with httpx.Client(
+                        timeout=timeout_s, follow_redirects=True, transport=transport
+                    ) as client:
+                        resp = client.get(
+                            lcfg.url,
+                            params={"SERVICE": "WMS", "REQUEST": "GetCapabilities"},
+                        )
+                        info = {
+                            "ok": resp.status_code == 200
+                            and b"ServiceExceptionReport" not in resp.content[:2048],
+                            "status_code": resp.status_code,
+                            "url": lcfg.url,
+                        }
+                else:
+                    adapter = create_adapter(lcfg.adapter, timeout_s=timeout_s, transport=transport)
+                    info = adapter.probe(layer_cfg=lcfg)
                 results.append({"land_code": code, "layer": str(layer), **info})
             except Exception as exc:
                 results.append(

@@ -576,3 +576,116 @@ def test_legacy_untyped_validators_and_wfs_premature_empty_page() -> None:
         bad_adapter.fetch_all(
             land_code="11", layer=LayerName.FLURSTUECKE, state_cfg=be_cfg, layer_cfg=lcfg
         )
+
+
+def test_two_level_atom_stac_pagination_and_wfs_probe() -> None:
+    # 1. Two-level INSPIRE ATOM feed (service feed -> child dataset feed -> layer StoredQuery)
+    service_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <link rel="describedby" href="https://example.org/broken-csw-404"/>
+        <link rel="alternate" type="application/atom+xml"
+              href="https://example.org/feeds/01001000.xml"/>
+      </entry>
+    </feed>"""
+    child_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <link rel="alternate" type="application/gml+xml"
+              href="https://example.org/wfs?Request=GetFeature&amp;StoredQuery_ID=GetFlstPunktByGemeinde"/>
+      </entry>
+      <entry>
+        <link rel="alternate" type="application/gml+xml"
+              href="https://example.org/wfs?Request=GetFeature&amp;StoredQuery_ID=GetFlstByGemeinde"/>
+      </entry>
+    </feed>"""
+    gml_body = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs/2.0"
+      xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:ave="http://example.org/ave">
+      <wfs:member>
+        <ave:Flurstueck gml:id="SH_1">
+          <ave:flstkennz>011259040003450000__</ave:flstkennz>
+          <ave:geometrie>
+            <gml:Polygon srsName="EPSG:25832"><gml:exterior><gml:LinearRing>
+              <gml:posList>
+                525000 6070000 525020 6070000 525020 6070020 525000 6070020 525000 6070000
+              </gml:posList>
+            </gml:LinearRing></gml:exterior></gml:Polygon>
+          </ave:geometrie>
+        </ave:Flurstueck>
+      </wfs:member>
+    </wfs:FeatureCollection>"""
+
+    def atom_handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        if u.endswith("/service.xml"):
+            return httpx.Response(200, content=service_xml)
+        if u.endswith("/01001000.xml"):
+            return httpx.Response(200, content=child_xml)
+        if "GetFlstByGemeinde" in u:
+            return httpx.Response(
+                200, content=gml_body, headers={"content-type": "application/xml"}
+            )
+        return httpx.Response(404)
+
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    sh_cfg = registry.states["01"]
+    sh_lcfg = sh_cfg.layers[LayerName.FLURSTUECKE].model_copy(
+        update={"derived_from": "https://example.org/service.xml"}
+    )
+    atom_ad = AtomStoredQueryAdapter(max_archives=1, transport=httpx.MockTransport(atom_handler))
+    feats = list(
+        atom_ad.iter_features(
+            land_code="01", layer=LayerName.FLURSTUECKE, state_cfg=sh_cfg, layer_cfg=sh_lcfg
+        )
+    )
+    assert len(feats) == 1
+    assert feats[0].properties["flstkennz"] == "011259040003450000__"
+
+    # 2. STAC rel="next" pagination + one preferred asset per item (.gpkg over .zip)
+    stac_p1 = {
+        "features": [
+            {
+                "assets": {
+                    "z": {"href": "https://example.org/d1.zip"},
+                    "g": {"href": "https://example.org/d1.gpkg"},
+                }
+            }
+        ],
+        "links": [{"rel": "next", "href": "https://example.org/items?page=2"}],
+    }
+    stac_p2 = {
+        "features": [{"assets": {"z": {"href": "https://example.org/d2.zip"}}}],
+        "links": [],
+    }
+    urls_p1 = discover_bulk_urls(
+        "https://example.org/items", json.dumps(stac_p1).encode("utf-8"), "application/json"
+    )
+    assert urls_p1 == ["https://example.org/d1.gpkg"]
+    nxt = BulkGpkgIndexAdapter._next_stac_page_url(
+        "https://example.org/items", json.dumps(stac_p1).encode("utf-8"), "application/json"
+    )
+    assert nxt == "https://example.org/items?page=2"
+    assert (
+        BulkGpkgIndexAdapter._next_stac_page_url(
+            "https://example.org/items?page=2",
+            json.dumps(stac_p2).encode("utf-8"),
+            "application/json",
+        )
+        is None
+    )
+
+    # 3. WFS probe sends SERVICE=WFS&REQUEST=GetCapabilities and rejects ExceptionReport
+    seen_params: list[dict[str, str]] = []
+
+    def wfs_probe_handler(request: httpx.Request) -> httpx.Response:
+        seen_params.append(dict(request.url.params))
+        if request.url.params.get("REQUEST") == "GetCapabilities":
+            return httpx.Response(200, text="<WFS_Capabilities/>")
+        return httpx.Response(400)
+
+    wfs_ad = PagedWfsAdapter(transport=httpx.MockTransport(wfs_probe_handler))
+    probe_res = wfs_ad.probe(layer_cfg=registry.states["11"].layers[LayerName.FLURSTUECKE])
+    assert probe_res["ok"] is True
+    assert seen_params[0]["SERVICE"] == "WFS"
+    assert seen_params[0]["REQUEST"] == "GetCapabilities"
