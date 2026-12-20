@@ -191,6 +191,14 @@ def parse_wfs_response(
                         crs = _extract_srs_from_gml(child, default_crs)
                     elif child.text and child.text.strip():
                         gml_props[cname] = child.text.strip()
+                    elif cname.lower() != "zeigtaufexternes":
+                        # Extract nested AAA/NAS GML leaf fields (e.g. AX_Flurstuecksnummer/zaehler)
+                        for leaf in child.iter():
+                            if leaf is child or len(leaf) > 0:
+                                continue
+                            if leaf.text and leaf.text.strip():
+                                lname = _strip_ns(leaf.tag)
+                                gml_props.setdefault(lname, leaf.text.strip())
                 elif child.text is not None:
                     gml_props[cname] = child.text.strip()
 
