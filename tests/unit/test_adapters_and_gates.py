@@ -790,3 +790,31 @@ def test_retrying_transport_recovers_remote_protocol_and_503() -> None:
         resp_500 = client.get("https://example.org/wfs")
     assert resp_500.status_code == 500
     assert calls_500 == 1
+
+
+def test_vg250_layer_filtering_excludes_views_and_drops_untagged_rows() -> None:
+    from alkis_de_srv.adapters.bulk import _name_matches_layer
+    from alkis_de_srv.models import RawFeature
+    from alkis_de_srv.normalize import normalize_feature
+
+    assert _name_matches_layer("vg250_gem", LayerName.VERWALTUNGSEINHEITEN)
+    assert _name_matches_layer("vg250_krs", LayerName.VERWALTUNGSEINHEITEN)
+    assert not _name_matches_layer("v_vg250_gem", LayerName.VERWALTUNGSEINHEITEN)
+    assert not _name_matches_layer("vg250_sta", LayerName.VERWALTUNGSEINHEITEN)
+    assert not _name_matches_layer("vg250_li", LayerName.VERWALTUNGSEINHEITEN)
+
+    reg = load_sources_registry()
+    st_cfg = reg.states["15"]
+    untagged = RawFeature(
+        properties={"GEN": "Flensburg"},
+        geometry=box(523000, 6067000, 524000, 6068000),
+        source_crs="EPSG:25832",
+        feature_type="v_vg250_gem",
+    )
+    row, _ = normalize_feature(
+        untagged,
+        layer=LayerName.VERWALTUNGSEINHEITEN,
+        land_code="15",
+        state_cfg=st_cfg,
+    )
+    assert row is None

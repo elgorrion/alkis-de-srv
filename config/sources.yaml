@@ -38,7 +38,7 @@ states:
     license_id: "CC BY 4.0"
     attribution: "© GeoBasis-DE/LVermGeo SH/CC BY 4.0"
     schema_mapper: ave
-    bbox_25832: [450000, 5910000, 660000, 6105000]
+    bbox_25832: [400000, 5910000, 680000, 6110000]
     layers:
       flurstuecke:
         capability: open_vector_full
@@ -79,7 +79,7 @@ states:
     license_id: "dl-de/by-2-0"
     attribution: "Freie und Hansestadt Hamburg, Landesbetrieb Geoinformation und Vermessung (LGV)"
     schema_mapper: ave
-    bbox_25832: [460000, 5915000, 590000, 5985000]
+    bbox_25832: [438000, 5915000, 592000, 5990000]
     layers:
       flurstuecke:
         capability: open_vector_full
@@ -125,7 +125,7 @@ states:
     license_id: "CC BY 4.0"
     attribution: "LGLN (<YYYY>) Creative Commons Namensnennung – 4.0 International (CC BY 4.0)"
     schema_mapper: ave
-    bbox_25832: [335000, 5680000, 680000, 5985000]
+    bbox_25832: [320000, 5680000, 680000, 6005000]
     layers:
       flurstuecke:
         capability: open_vector_full
@@ -226,7 +226,7 @@ states:
     license_id: "dl-de/zero-2-0"
     attribution: "Geobasis NRW (dl-de/zero-2-0 — keine Namensnennung erforderlich)"
     schema_mapper: ave
-    bbox_25832: [280000, 5575000, 535000, 5820000]
+    bbox_25832: [275000, 5575000, 535000, 5825000]
     layers:
       flurstuecke:
         capability: open_vector_full
@@ -318,7 +318,7 @@ states:
     license_id: "dl-de/by-2-0"
     attribution: "© GeoBasis-DE / LVermGeoRP (<YYYY>), dl-de/by-2-0, http://www.lvermgeo.rlp.de [Daten bearbeitet]"
     schema_mapper: ave
-    bbox_25832: [290000, 5425000, 470000, 5645000]
+    bbox_25832: [290000, 5420000, 470000, 5650000]
     layers:
       flurstuecke:
         capability: open_vector_full
@@ -362,7 +362,7 @@ states:
     license_id: "dl-de/by-2-0"
     attribution: "LGL-BW (<YYYY>) Datenlizenz Deutschland - Namensnennung - Version 2.0, www.lgl-bw.de"
     schema_mapper: bw_nora
-    bbox_25832: [385000, 5265000, 615000, 5520000]
+    bbox_25832: [385000, 5260000, 615000, 5520000]
     layers:
       flurstuecke:
         capability: open_vector_full
@@ -606,7 +606,7 @@ states:
     license_id: "dl-de/by-2-0"
     attribution: "© GeoBasis-DE/M-V <YYYY>"
     schema_mapper: ave
-    bbox_25832: [600000, 5885000, 865000, 6085000]
+    bbox_25832: [600000, 5885000, 865000, 6095000]
     layers:
       flurstuecke:
         capability: open_vector_full

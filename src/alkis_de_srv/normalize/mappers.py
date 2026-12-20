@@ -517,10 +517,10 @@ def normalize_feature(
     props = _lower_props(raw.properties)
     active_mapper = mapper or state_cfg.effective_mapper(layer)
 
-    # Filter national BKG VG250 datasets to the requested state before bounds checks
+    # Filter national BKG VG250 datasets fail-closed to the requested state before bounds checks
     if active_mapper == SchemaMapperKind.BKG_VG250:
         vg_code_raw = _as_str(_pick(props, "sn_l", "ags", "ars"))
-        if vg_code_raw and vg_code_raw[:2].zfill(2) != land_code:
+        if not vg_code_raw or vg_code_raw[:2].zfill(2) != land_code:
             return None, False
 
     geom, was_repaired = normalize_geometry(

@@ -42,7 +42,15 @@ _LAYER_MATCH_HINTS: dict[LayerName, tuple[str, ...]] = {
     LayerName.GEBAEUDE: ("gebaeud", "gebaued", "bauwerk", "hausumr", "hu_"),
     LayerName.NUTZUNG: ("nutzung", "tn_", "tatsaech"),
     LayerName.KATASTERBEZIRKE: ("kataster", "gemarkung", "flur"),
-    LayerName.VERWALTUNGSEINHEITEN: ("verwaltung", "gemeinde", "kreis", "vg250"),
+    LayerName.VERWALTUNGSEINHEITEN: (
+        "verwaltung",
+        "gemeinde",
+        "kreis",
+        "vg250_gem",
+        "vg250_krs",
+        "vg250_rbz",
+        "vg250_lan",
+    ),
 }
 
 _LAYER_EXCLUDE_HINTS: dict[LayerName, tuple[str, ...]] = {
@@ -50,7 +58,14 @@ _LAYER_EXCLUDE_HINTS: dict[LayerName, tuple[str, ...]] = {
     LayerName.GEBAEUDE: ("bauwerke_p", "bauwerke_l"),
     LayerName.NUTZUNG: ("nutzungflurst",),
     LayerName.KATASTERBEZIRKE: ("flurst",),
-    LayerName.VERWALTUNGSEINHEITEN: (),
+    LayerName.VERWALTUNGSEINHEITEN: (
+        "v_vg250",
+        "v_vz250",
+        "vg250_sta",
+        "vg250_vwg",
+        "vg250_li",
+        "vg250_pk",
+    ),
 }
 
 
