@@ -7,9 +7,11 @@ import math
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import httpx
+from pyproj import Transformer
 from shapely.geometry import MultiPolygon, Polygon, shape
 
 from alkis_de_srv.adapters.base import (
@@ -218,6 +220,19 @@ def _feature_dedup_key(feat: RawFeature) -> str:
     return f"{feat.feature_type}:geom:{feat.geometry.wkb_hex[:32]}"
 
 
+@lru_cache(maxsize=8)
+def _bbox_transformer(target_crs: str) -> Transformer:
+    return Transformer.from_crs("EPSG:25832", target_crs, always_xy=True)
+
+
+def _bbox_in_crs(
+    bbox_25832: tuple[float, float, float, float], target_crs: str
+) -> tuple[float, float, float, float]:
+    if target_crs.upper() == "EPSG:25832":
+        return bbox_25832
+    return _bbox_transformer(target_crs).transform_bounds(*bbox_25832, densify_pts=8)
+
+
 def _probe_wfs_capabilities(
     adapter: SourceAdapter, *, layer_cfg: LayerSourceConfig
 ) -> dict[str, Any]:
@@ -419,10 +434,9 @@ class QuadtreeWfsAdapter(SourceAdapter):
             auth=auth,
             transport=self.transport,
         ) as client:
+            native_bbox = _bbox_in_crs(state_cfg.bbox_25832, state_cfg.native_crs)
             for ftype in feature_types:
-                stack: list[tuple[tuple[float, float, float, float], int]] = [
-                    (state_cfg.bbox_25832, 0)
-                ]
+                stack: list[tuple[tuple[float, float, float, float], int]] = [(native_bbox, 0)]
                 while stack:
                     bbox, depth = stack.pop()
                     minx, miny, maxx, maxy = bbox
@@ -431,7 +445,7 @@ class QuadtreeWfsAdapter(SourceAdapter):
                         "VERSION": "2.0.0",
                         "REQUEST": "GetFeature",
                         "TYPENAMES": ftype,
-                        "BBOX": f"{minx},{miny},{maxx},{maxy},EPSG:25832",
+                        "BBOX": f"{minx},{miny},{maxx},{maxy},{state_cfg.native_crs}",
                         "SRSNAME": state_cfg.native_crs,
                     }
                     if layer_cfg.count_default:
@@ -528,6 +542,7 @@ class LiveWfsProxyAdapter(SourceAdapter):
         if not feature_types:
             raise AdapterError(f"No feature_type configured for {land_code}/{layer}")
 
+        n_minx, n_miny, n_maxx, n_maxy = _bbox_in_crs(bbox_25832, state_cfg.native_crs)
         auth = resolve_basic_auth(layer_cfg.env_basic_auth) if layer_cfg.env_basic_auth else None
         results: list[RawFeature] = []
         with build_http_client(
@@ -542,7 +557,7 @@ class LiveWfsProxyAdapter(SourceAdapter):
                     "VERSION": "2.0.0",
                     "REQUEST": "GetFeature",
                     "TYPENAMES": ftype,
-                    "BBOX": f"{minx},{miny},{maxx},{maxy},EPSG:25832",
+                    "BBOX": f"{n_minx},{n_miny},{n_maxx},{n_maxy},{state_cfg.native_crs}",
                     "COUNT": limit,
                     "SRSNAME": state_cfg.native_crs,
                 }
