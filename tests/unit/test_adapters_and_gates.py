@@ -646,11 +646,18 @@ def test_two_level_atom_stac_pagination_and_wfs_probe() -> None:
     stac_p1 = {
         "features": [
             {
+                "id": "FS_LN_03_NI_240101",
+                "properties": {"datetime": "2024-01-01T00:00:00Z"},
+                "assets": {"g": {"href": "https://example.org/old_2024.gpkg"}},
+            },
+            {
+                "id": "FS_LN_03_NI_260101",
+                "properties": {"datetime": "2026-01-01T00:00:00Z"},
                 "assets": {
                     "z": {"href": "https://example.org/d1.zip"},
                     "g": {"href": "https://example.org/d1.gpkg"},
-                }
-            }
+                },
+            },
         ],
         "links": [{"rel": "next", "href": "https://example.org/items?page=2"}],
     }

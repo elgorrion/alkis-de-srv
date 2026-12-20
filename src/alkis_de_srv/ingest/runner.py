@@ -22,14 +22,13 @@ from alkis_de_srv.ingest.swap import (
     _table_exists,
     detach_live_partition_safely,
     ensure_live_partition_reattached,
-    ingest_rows_into_partition,
-    load_reference_boundary,
+    ingest_stream_into_partition,
     record_run_failure,
     record_run_start,
     sweep_orphan_old_tables,
 )
 from alkis_de_srv.models import AdapterKind, CapabilityClass, LayerName, SourceMode
-from alkis_de_srv.normalize import PIIViolationError, normalize_batch
+from alkis_de_srv.normalize import PIIViolationError
 
 
 def run_sql_derived_layer(
@@ -239,9 +238,10 @@ def ingest_state_layer(
     max_archives: int | None = None,
     max_features: int | None = None,
     enforce_state_bounds: bool = True,
+    allow_deduplicate: bool = False,
     force: bool = False,
 ) -> PartitionSwapResult:
-    """Run full fetch -> normalize -> quality gates -> atomic swap with full failure auditing."""
+    """Run streaming fetch -> normalize -> quality gates -> atomic swap with full auditing."""
     state_cfg = registry.states[land_code]
     layer_cfg = state_cfg.layers[layer]
 
@@ -267,7 +267,6 @@ def ingest_state_layer(
     license_url = registry.license_url_for(state_cfg.license_id)
     prev_count = _previous_feature_count(conn, land_code, layer)
     previous_etag = None if force else _last_successful_etag(conn, land_code, layer)
-    ref_boundary = load_reference_boundary(conn, land_code) if enforce_state_bounds else None
 
     record_run_start(conn, run_id=run_id, land_code=land_code, layer=layer)
 
@@ -287,15 +286,15 @@ def ingest_state_layer(
             max_features=max_features,
             cache_dir=cache_subdir,
         )
-        batch = adapter.fetch_all(
+        stream = adapter.open_stream(
             land_code=land_code,
             layer=layer,
             state_cfg=state_cfg,
             layer_cfg=layer_cfg,
             previous_etag=previous_etag,
         )
-        cached_paths_to_purge = list(batch.cached_paths)
-        if batch.skipped_unchanged:
+        cached_paths_to_purge = list(stream.cached_paths)
+        if stream.skipped_unchanged:
             now = datetime.now(UTC)
             duration_s = time.monotonic() - started
             with conn.cursor() as cur:
@@ -305,7 +304,7 @@ def ingest_state_layer(
                     SET finished_at = %s, status = 'skipped', duration_s = %s, etag_or_hash = %s
                     WHERE run_id = %s
                     """,
-                    (now, duration_s, batch.etag_or_hash, run_id),
+                    (now, duration_s, stream.etag_or_hash, run_id),
                 )
             conn.commit()
             return PartitionSwapResult(
@@ -317,15 +316,6 @@ def ingest_state_layer(
                 rows_invalid_fixed=0,
                 duration_s=duration_s,
             )
-
-        normalized = normalize_batch(
-            batch.features,
-            layer=layer,
-            land_code=land_code,
-            state_cfg=state_cfg,
-            enforce_state_bounds=enforce_state_bounds,
-            reference_boundary=ref_boundary,
-        )
     except Exception as exc:
         if isinstance(exc, PIIViolationError):
             for cached_file in cached_paths_to_purge:
@@ -352,19 +342,20 @@ def ingest_state_layer(
         )
         raise
 
-    return ingest_rows_into_partition(
+    return ingest_stream_into_partition(
         conn,
-        rows=normalized.rows,
+        raw_features=stream.features,
         land_code=land_code,
         layer=layer,
         state_cfg=state_cfg,
         layer_cfg=layer_cfg,
         license_url=license_url,
-        rows_invalid_fixed=normalized.rows_invalid_fixed,
-        etag_or_hash=batch.etag_or_hash,
+        etag_or_hash=stream.etag_or_hash,
         source_mode=SourceMode.CENTRAL_POSTGIS,
+        allow_deduplicate=allow_deduplicate,
         enforce_state_bounds=enforce_state_bounds,
         run_id=run_id,
+        cached_paths=cached_paths_to_purge,
     )
 
 

@@ -35,6 +35,17 @@ class FetchBatch:
     cached_paths: list[Path] = field(default_factory=list)
 
 
+@dataclass(slots=True)
+class FetchStream:
+    """Streaming container yielding RawFeature items without buffering an entire state in RAM."""
+
+    features: Iterator[RawFeature]
+    etag_or_hash: str | None = None
+    skipped_unchanged: bool = False
+    warnings: list[str] = field(default_factory=list)
+    cached_paths: list[Path] = field(default_factory=list)
+
+
 def resolve_basic_auth(env_pair: tuple[str, str] | None) -> tuple[str, str] | None:
     """Resolve optional (USER_ENV, PASS_ENV) credentials from environment variables."""
     if not env_pair:
@@ -103,6 +114,26 @@ class SourceAdapter(ABC):
         previous_etag: str | None = None,
     ) -> Iterator[RawFeature]:
         """Yield RawFeature instances for one state x layer."""
+
+    def open_stream(
+        self,
+        *,
+        land_code: str,
+        layer: LayerName,
+        state_cfg: StateSourceConfig,
+        layer_cfg: LayerSourceConfig,
+        previous_etag: str | None = None,
+    ) -> FetchStream:
+        """Open a lazy feature stream for bounded-memory ingestion."""
+        return FetchStream(
+            features=self.iter_features(
+                land_code=land_code,
+                layer=layer,
+                state_cfg=state_cfg,
+                layer_cfg=layer_cfg,
+                previous_etag=previous_etag,
+            )
+        )
 
     def fetch_all(
         self,

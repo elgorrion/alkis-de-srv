@@ -11,6 +11,21 @@ services:
   db:
     image: postgis/postgis:19-3.7-alpine
     profiles: ["central", "ingest"]
+    shm_size: ${POSTGRES_SHM_SIZE:-1gb}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-512MB}
+      - -c
+      - maintenance_work_mem=${POSTGRES_MAINTENANCE_WORK_MEM:-512MB}
+      - -c
+      - work_mem=${POSTGRES_WORK_MEM:-32MB}
+      - -c
+      - max_wal_size=${POSTGRES_MAX_WAL_SIZE:-2GB}
+      - -c
+      - max_parallel_maintenance_workers=${POSTGRES_PARALLEL_WORKERS:-4}
+      - -c
+      - checkpoint_completion_target=0.9
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-alkis}
       POSTGRES_USER: ${POSTGRES_USER:-alkis}
@@ -202,3 +217,9 @@ volumes:
   mapproxy_cache:
   vg250_data:
   ingest_cache:
+
+networks:
+  default:
+    driver: bridge
+    driver_opts:
+      com.docker.network.driver.mtu: "${DOCKER_NETWORK_MTU:-1500}"

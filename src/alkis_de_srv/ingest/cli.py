@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import psycopg
@@ -107,6 +108,14 @@ def cmd_run(
     force: bool = typer.Option(
         False, "--force", help="Ignore previous ETag/Last-Modified and re-ingest."
     ),
+    deduplicate: bool = typer.Option(
+        False,
+        "--deduplicate",
+        help="Deduplicate duplicate canonical PK rows across county/tile overlaps in staging.",
+    ),
+    workers: int = typer.Option(
+        1, "--workers", "-w", min=1, max=16, help="Parallel state worker threads."
+    ),
 ) -> None:
     """Run isolated staging -> quality-gate -> atomic partition swap ingestion."""
     settings = AppSettings()
@@ -117,13 +126,13 @@ def cmd_run(
         else registry.enabled_state_codes(settings.enabled_states)
     )
     layers = layer or list(ALL_LAYERS)
+    active_codes = [
+        c for c in codes if not (schedule_filter and registry.states[c].schedule != schedule_filter)
+    ]
 
-    failures = 0
-    with psycopg.connect(settings.database_url) as conn:
-        for code in codes:
-            st_cfg = registry.states[code]
-            if schedule_filter and st_cfg.schedule != schedule_filter:
-                continue
+    def _run_one_state(code: str) -> int:
+        state_failures = 0
+        with psycopg.connect(settings.database_url) as conn:
             for lyr in layers:
                 try:
                     res = ingest_state_layer(
@@ -134,6 +143,7 @@ def cmd_run(
                         settings=settings,
                         max_archives=max_archives,
                         max_features=max_features,
+                        allow_deduplicate=deduplicate,
                         force=force,
                     )
                     typer.echo(
@@ -141,8 +151,19 @@ def cmd_run(
                         f"repaired={res.rows_invalid_fixed} duration={res.duration_s:.2f}s"
                     )
                 except Exception as exc:
-                    failures += 1
+                    state_failures += 1
                     typer.echo(f"[{code}/{lyr}] FAILED: {exc}", err=True)
+        return state_failures
+
+    failures = 0
+    if workers <= 1 or len(active_codes) <= 1:
+        for code in active_codes:
+            failures += _run_one_state(code)
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, len(active_codes))) as pool:
+            futs = [pool.submit(_run_one_state, code) for code in active_codes]
+            for fut in as_completed(futs):
+                failures += fut.result()
 
     if failures:
         sys.exit(1)
