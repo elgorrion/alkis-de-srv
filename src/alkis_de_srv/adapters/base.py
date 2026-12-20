@@ -231,6 +231,27 @@ def _cache_file_lock(lock_path: Path) -> Generator[None]:
             _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
 
 
+def _read_cache_meta(meta_path: Path) -> dict[str, str] | None:
+    """Read cache validator JSON, returning None when missing or structurally invalid."""
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    return {str(k): v for k, v in raw.items() if isinstance(v, str)}
+
+
+def _token_from_cache_meta(meta: Mapping[str, str]) -> str | None:
+    if meta.get("etag"):
+        return f"etag:{meta['etag']}"
+    if meta.get("last_modified"):
+        return f"lm:{meta['last_modified']}"
+    if meta.get("sha256"):
+        return f"sha256:{meta['sha256']}"
+    return None
+
+
 def download_to_cache(
     client: httpx.Client,
     url: str,
@@ -258,13 +279,9 @@ def download_to_cache(
         lock_path = cache_dir / f"{url_hash}.lock"
 
     req_headers: dict[str, str] = dict(extra_headers or {})
-    cached_meta: dict[str, str] = {}
     with _cache_file_lock(lock_path):
         if data_path.exists() and meta_path.exists():
-            try:
-                cached_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            except OSError, ValueError:
-                cached_meta = {}
+            cached_meta = _read_cache_meta(meta_path) or {}
             if cached_meta.get("etag") and "If-None-Match" not in req_headers:
                 req_headers["If-None-Match"] = cached_meta["etag"]
             if cached_meta.get("last_modified") and "If-Modified-Since" not in req_headers:
@@ -274,17 +291,10 @@ def download_to_cache(
         if resp.status_code == 304:
             with _cache_file_lock(lock_path):
                 if data_path.exists() and meta_path.exists():
-                    try:
-                        current_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    except OSError, ValueError:
-                        return None, None, ""
-                    if current_meta.get("etag"):
-                        token = f"etag:{current_meta['etag']}"
-                    elif current_meta.get("last_modified"):
-                        token = f"lm:{current_meta['last_modified']}"
-                    else:
-                        token = f"sha256:{current_meta.get('sha256', '')}"
-                    return data_path, meta_path, token
+                    current_meta = _read_cache_meta(meta_path)
+                    token = _token_from_cache_meta(current_meta) if current_meta else None
+                    if token is not None:
+                        return data_path, meta_path, token
             return None, None, ""
 
         resp.raise_for_status()

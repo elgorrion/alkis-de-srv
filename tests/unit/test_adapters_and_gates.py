@@ -1176,3 +1176,13 @@ def test_download_to_cache_304_reads_latest_metadata_under_lock(tmp_path: Path) 
     assert got_meta == meta_path
     assert got_path.read_bytes() == b"payload-B"
     assert token == 'etag:"v2"'
+
+    # Structurally corrupt metadata (non-dict JSON or empty dict) returns (None, None, "")
+    for bad_meta in ("null", "[]", "{}"):
+        meta_path.write_text(bad_meta, encoding="utf-8")
+        with httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(304))) as client:
+            assert download_to_cache(client, url, cache_dir=tmp_path, filename="archive.zip") == (
+                None,
+                None,
+                "",
+            )
