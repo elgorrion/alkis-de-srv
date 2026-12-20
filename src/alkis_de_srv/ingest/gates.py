@@ -10,7 +10,7 @@ from shapely.geometry import MultiPolygon
 
 from alkis_de_srv.config import StateSourceConfig
 from alkis_de_srv.models import LayerName
-from alkis_de_srv.normalize.crs import check_within_state_bounds
+from alkis_de_srv.normalize.crs import check_within_state_bounds, prepare_buffered_boundary
 from alkis_de_srv.normalize.flstkennz import FLSTKENNZ_RE
 from alkis_de_srv.normalize.pii import enforce_canonical_allowlist
 
@@ -74,6 +74,11 @@ def run_quality_gates(
     validated: list[dict[str, Any]] = []
     seen_pks: set[tuple[str, ...]] = set()
     duplicates_removed = 0
+    prepared_boundary = (
+        prepare_buffered_boundary(reference_boundary)
+        if (enforce_state_bounds and reference_boundary is not None)
+        else None
+    )
 
     for idx, row in enumerate(rows):
         # Gate 1: Zero-PII & canonical allowlist
@@ -107,7 +112,10 @@ def run_quality_gates(
                 f"Row {idx} ({pk}) failed geometry gate: expected valid non-empty MultiPolygon"
             )
         if enforce_state_bounds and not check_within_state_bounds(
-            geom, state_cfg.bbox_25832, reference_boundary=reference_boundary
+            geom,
+            state_cfg.bbox_25832,
+            reference_boundary=reference_boundary,
+            prepared_boundary=prepared_boundary,
         ):
             raise QualityGateError(
                 f"Row {idx} ({pk}) fell outside state {land_code} bounds {state_cfg.bbox_25832}: "

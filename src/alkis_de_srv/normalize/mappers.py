@@ -19,6 +19,7 @@ from alkis_de_srv.normalize.crs import (
     check_within_state_bounds,
     compute_label_point,
     normalize_geometry,
+    prepare_buffered_boundary,
 )
 from alkis_de_srv.normalize.flstkennz import (
     format_flurstueck_label,
@@ -500,6 +501,7 @@ def normalize_feature(
     mapper: SchemaMapperKind | None = None,
     enforce_state_bounds: bool = True,
     reference_boundary: Any | None = None,
+    prepared_boundary: Any | None = None,
     auto_fix_axis: bool = False,
     ingested_at: datetime | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
@@ -523,7 +525,10 @@ def normalize_feature(
         return None, was_repaired
 
     if enforce_state_bounds and not check_within_state_bounds(
-        geom, state_cfg.bbox_25832, reference_boundary=reference_boundary
+        geom,
+        state_cfg.bbox_25832,
+        reference_boundary=reference_boundary,
+        prepared_boundary=prepared_boundary,
     ):
         raise AxisOrderError(
             f"Normalized geometry for state {land_code} ({state_cfg.iso_code}) "
@@ -587,11 +592,21 @@ def normalize_batch(
     mapper: SchemaMapperKind | None = None,
     enforce_state_bounds: bool = True,
     reference_boundary: Any | None = None,
+    prepared_boundary: Any | None = None,
     auto_fix_axis: bool = False,
 ) -> NormalizationResult:
     """Normalize an iterable of raw features and collect repair/skip telemetry."""
     result = NormalizationResult()
     now = datetime.now(UTC)
+    effective_prepared = (
+        prepared_boundary
+        if prepared_boundary is not None
+        else (
+            prepare_buffered_boundary(reference_boundary)
+            if (enforce_state_bounds and reference_boundary is not None)
+            else None
+        )
+    )
     for raw in features:
         row, repaired = normalize_feature(
             raw,
@@ -601,6 +616,7 @@ def normalize_batch(
             mapper=mapper,
             enforce_state_bounds=enforce_state_bounds,
             reference_boundary=reference_boundary,
+            prepared_boundary=effective_prepared,
             auto_fix_axis=auto_fix_axis,
             ingested_at=now,
         )

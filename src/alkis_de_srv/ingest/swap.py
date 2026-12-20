@@ -14,13 +14,14 @@ from typing import Any, Literal, LiteralString, cast
 
 import psycopg
 from psycopg import sql
-from shapely import from_wkb
+from shapely import from_wkb, set_srid, to_wkb
 from shapely.geometry.base import BaseGeometry
 
 from alkis_de_srv.config import LayerSourceConfig, StateSourceConfig
 from alkis_de_srv.ingest.gates import QualityGateError, run_quality_gates
 from alkis_de_srv.models import CapabilityClass, LayerName, RawFeature, SourceMode
 from alkis_de_srv.normalize import PIIViolationError, normalize_batch
+from alkis_de_srv.normalize.crs import prepare_buffered_boundary
 
 LAYER_COLUMN_ORDER: dict[LayerName, tuple[str, ...]] = {
     LayerName.FLURSTUECKE: (
@@ -480,8 +481,8 @@ def _table_exists(conn: psycopg.Connection[Any], schema: str, table_name: str) -
 
 def _serialize_cell(value: Any) -> Any:
     if isinstance(value, BaseGeometry):
-        # PostGIS EWKT with explicit canonical EPSG:25832 SRID
-        return f"SRID=25832;{value.wkt}"
+        # PostGIS EWKB hex with explicit canonical EPSG:25832 SRID (much faster than EWKT)
+        return to_wkb(set_srid(value, 25832), hex=True, include_srid=True)
     return value
 
 
@@ -819,6 +820,7 @@ def ingest_stream_into_partition(
 
     prev_count = _previous_feature_count(conn, land_code, layer)
     ref_boundary = load_reference_boundary(conn, land_code) if enforce_state_bounds else None
+    prepared_boundary = prepare_buffered_boundary(ref_boundary)
     cols = LAYER_COLUMN_ORDER[layer]
     col_idents = sql.SQL(", ").join(sql.Identifier(c) for c in cols)
     copy_sql = sql.SQL("COPY staging.{} ({}) FROM STDIN").format(
@@ -855,6 +857,7 @@ def ingest_stream_into_partition(
                 state_cfg=state_cfg,
                 enforce_state_bounds=enforce_state_bounds,
                 reference_boundary=ref_boundary,
+                prepared_boundary=prepared_boundary,
             )
             total_repaired += norm.rows_invalid_fixed
             if not norm.rows:

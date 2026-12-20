@@ -61,45 +61,57 @@ def read_ogr_path(
     default_crs: str = "EPSG:25832",
     layer_names: list[str] | None = None,
     max_features: int | None = None,
+    chunk_size: int = 50_000,
 ) -> Iterator[RawFeature]:
-    """Stream features from a local GPKG/SHP/GML/GeoJSON file via pyogrio."""
+    """Stream features in bounded chunks from a local GPKG/SHP/GML/GeoJSON file via pyogrio."""
     chosen = layer_names or _select_ogr_layers(path, target_layer)
     emitted = 0
     for ogr_layer in chosen:
-        remaining = (max_features - emitted) if max_features is not None else None
-        if remaining is not None and remaining <= 0:
-            return
-        meta, fids, geometry_wkb, field_data = pyogrio.raw.read(
-            str(path), layer=ogr_layer, max_features=remaining
-        )
-        crs_str = meta.get("crs") or default_crs
-        fields: list[str] = list(meta.get("fields", []))
-        count = len(geometry_wkb)
-        for idx in range(count):
-            wkb_bytes = geometry_wkb[idx]
-            if wkb_bytes is None:
-                continue
-            geom = from_wkb(wkb_bytes)
-            props: dict[str, Any] = {}
-            for col_idx, col_name in enumerate(fields):
-                val = field_data[col_idx][idx]
-                if hasattr(val, "item"):
-                    val = val.item()
-                props[col_name] = val
-            if fids is not None and len(fids) > idx:
-                fid = f"{path.stem}:{ogr_layer}:{fids[idx]}"
-            else:
-                fid = f"{path.stem}:{ogr_layer}:{idx}"
-            yield RawFeature(
-                properties=props,
-                geometry=geom,
-                source_crs=str(crs_str),
-                feature_type=ogr_layer,
-                source_oid_hint=fid,
-            )
-            emitted += 1
-            if max_features is not None and emitted >= max_features:
+        offset = 0
+        while True:
+            remaining = (max_features - emitted) if max_features is not None else None
+            if remaining is not None and remaining <= 0:
                 return
+            read_limit = min(chunk_size, remaining) if remaining is not None else chunk_size
+            meta, fids, geometry_wkb, field_data = pyogrio.raw.read(
+                str(path),
+                layer=ogr_layer,
+                skip_features=offset,
+                max_features=read_limit,
+            )
+            crs_str = meta.get("crs") or default_crs
+            fields: list[str] = list(meta.get("fields", []))
+            count = len(geometry_wkb)
+            if count == 0:
+                break
+            for idx in range(count):
+                wkb_bytes = geometry_wkb[idx]
+                if wkb_bytes is None:
+                    continue
+                geom = from_wkb(wkb_bytes)
+                props: dict[str, Any] = {}
+                for col_idx, col_name in enumerate(fields):
+                    val = field_data[col_idx][idx]
+                    if hasattr(val, "item"):
+                        val = val.item()
+                    props[col_name] = val
+                if fids is not None and len(fids) > idx:
+                    fid = f"{path.stem}:{ogr_layer}:{fids[idx]}"
+                else:
+                    fid = f"{path.stem}:{ogr_layer}:{offset + idx}"
+                yield RawFeature(
+                    properties=props,
+                    geometry=geom,
+                    source_crs=str(crs_str),
+                    feature_type=ogr_layer,
+                    source_oid_hint=fid,
+                )
+                emitted += 1
+                if max_features is not None and emitted >= max_features:
+                    return
+            offset += count
+            if count < read_limit:
+                break
 
 
 def read_zip_archive(

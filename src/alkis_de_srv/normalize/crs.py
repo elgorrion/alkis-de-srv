@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 from pyproj import CRS, Transformer
-from shapely import make_valid
+from shapely import make_valid, prepare
 from shapely import transform as shapely_transform
 from shapely.geometry import (
     GeometryCollection,
@@ -146,16 +146,30 @@ def compute_label_point(geom: MultiPolygon) -> Point:
     return geom.representative_point()
 
 
+def prepare_buffered_boundary(
+    reference_boundary: BaseGeometry | None, tolerance_m: float = 2000.0
+) -> BaseGeometry | None:
+    """Buffer and spatially index a reference state polygon once for fast per-feature checks."""
+    if reference_boundary is None or reference_boundary.is_empty:
+        return None
+    buffered = reference_boundary.buffer(tolerance_m)
+    prepare(buffered)
+    return buffered
+
+
 def check_within_state_bounds(
     geom: BaseGeometry,
     bbox_25832: tuple[float, float, float, float],
     *,
     tolerance_m: float = 2000.0,
     reference_boundary: BaseGeometry | None = None,
+    prepared_boundary: BaseGeometry | None = None,
 ) -> bool:
     """Assert that a canonical EPSG:25832 geometry fits within state boundary + tolerance."""
     if geom.is_empty:
         return False
+    if prepared_boundary is not None:
+        return bool(prepared_boundary.contains(geom))
     if reference_boundary is not None and not reference_boundary.is_empty:
         return bool(reference_boundary.buffer(tolerance_m).contains(geom))
     minx, miny, maxx, maxy = bbox_25832
