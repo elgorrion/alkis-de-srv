@@ -736,3 +736,43 @@ def test_two_level_atom_stac_pagination_and_wfs_probe() -> None:
     )
     by_flst_probe = next(r for r in wms_probe if r["layer"] == "flurstuecke")
     assert by_flst_probe["ok"] is False
+
+
+def test_retrying_transport_recovers_remote_protocol_and_503() -> None:
+    from alkis_de_srv.adapters.base import RetryingTransport, build_http_client, get_with_retry
+
+    calls = 0
+
+    def flaky_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        if calls == 2:
+            return httpx.Response(503, text="temporarily unavailable")
+        return httpx.Response(200, text="ok")
+
+    transport = RetryingTransport(
+        httpx.MockTransport(flaky_handler), max_retries=3, backoff_s=0.0
+    )
+    with build_http_client(transport=transport) as client:
+        resp = get_with_retry(client, "https://example.org/wfs", backoff_s=0.0)
+    assert resp.status_code == 200
+    assert resp.text == "ok"
+    assert calls == 3
+
+    # HTTP 500 is NOT retried by RetryingTransport (QuadtreeWfsAdapter splits on 500)
+    calls_500 = 0
+
+    def err_500_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls_500
+        calls_500 += 1
+        return httpx.Response(500, text="oversized bbox")
+
+    transport_500 = RetryingTransport(
+        httpx.MockTransport(err_500_handler), max_retries=3, backoff_s=0.0
+    )
+    with build_http_client(transport=transport_500) as client:
+        resp_500 = client.get("https://example.org/wfs")
+    assert resp_500.status_code == 500
+    assert calls_500 == 1

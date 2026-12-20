@@ -24,6 +24,7 @@ from alkis_de_srv.adapters.base import (
     FetchStream,
     SourceAdapter,
     build_http_client,
+    get_with_retry,
     is_ogc_capabilities_ok,
     resolve_basic_auth,
 )
@@ -745,7 +746,7 @@ class AtomStoredQueryAdapter(SourceAdapter):
             auth=auth,
             transport=self.transport,
         ) as client:
-            feed_resp = client.get(feed_url)
+            feed_resp = get_with_retry(client, feed_url)
             feed_resp.raise_for_status()
             child_feeds = self.parse_child_feed_links(feed_resp.content)
             if child_feeds:
@@ -753,7 +754,7 @@ class AtomStoredQueryAdapter(SourceAdapter):
                     child_feeds = child_feeds[: self.max_archives]
                 query_links: list[str] = []
                 for child_url in child_feeds:
-                    child_resp = client.get(child_url)
+                    child_resp = get_with_retry(client, child_url)
                     child_resp.raise_for_status()
                     query_links.extend(
                         self.parse_atom_links(child_resp.content, layer=layer, strict_layer=True)
@@ -766,7 +767,7 @@ class AtomStoredQueryAdapter(SourceAdapter):
 
             emitted = 0
             for link in links:
-                resp = client.get(link)
+                resp = get_with_retry(client, link)
                 resp.raise_for_status()
                 page = parse_wfs_response(
                     resp.content,

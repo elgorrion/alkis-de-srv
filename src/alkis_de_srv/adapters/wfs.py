@@ -19,6 +19,7 @@ from alkis_de_srv.adapters.base import (
     BBoxTooLargeError,
     SourceAdapter,
     build_http_client,
+    get_with_retry,
     is_ogc_capabilities_ok,
     resolve_basic_auth,
 )
@@ -335,7 +336,7 @@ class PagedWfsAdapter(SourceAdapter):
                     }
                     if use_json:
                         params["OUTPUTFORMAT"] = "application/json"
-                    resp = client.get(layer_cfg.url, params=params)
+                    resp = get_with_retry(client, layer_cfg.url, params=params)
                     if use_json and (
                         resp.status_code >= 400
                         or not resp.content.lstrip().startswith(b"{")
@@ -343,7 +344,7 @@ class PagedWfsAdapter(SourceAdapter):
                         # Server does not support GeoJSON (e.g. BW/SL GML 3.2) -> fallback to GML
                         use_json = False
                         params.pop("OUTPUTFORMAT", None)
-                        resp = client.get(layer_cfg.url, params=params)
+                        resp = get_with_retry(client, layer_cfg.url, params=params)
                     resp.raise_for_status()
                     page = parse_wfs_response(
                         resp.content,

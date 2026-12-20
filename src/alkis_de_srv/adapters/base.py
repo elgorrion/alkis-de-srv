@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+import time
 import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,78 @@ def is_ogc_capabilities_ok(resp: httpx.Response) -> bool:
     return root_local not in ("exceptionreport", "serviceexceptionreport")
 
 
+_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 502, 503, 504})
+_RETRYABLE_TRANSPORT_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.ReadError,
+    httpx.RemoteProtocolError,
+    httpx.WriteError,
+)
+
+
+class RetryingTransport(httpx.BaseTransport):
+    """Retries idempotent GET/HEAD requests on transient transport errors and 429/502/503/504."""
+
+    def __init__(
+        self,
+        wrapped: httpx.BaseTransport,
+        *,
+        max_retries: int = 3,
+        backoff_s: float = 0.25,
+    ) -> None:
+        self._wrapped = wrapped
+        self.max_retries = max_retries
+        self.backoff_s = backoff_s
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if request.method.upper() not in ("GET", "HEAD"):
+            return self._wrapped.handle_request(request)
+
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = self._wrapped.handle_request(request)
+            except _RETRYABLE_TRANSPORT_ERRORS as exc:
+                last_exc = exc
+                if attempt >= self.max_retries:
+                    raise
+                time.sleep(self.backoff_s * (2**attempt))
+                continue
+
+            if response.status_code in _RETRYABLE_STATUS_CODES and attempt < self.max_retries:
+                response.close()
+                time.sleep(self.backoff_s * (2**attempt))
+                continue
+            return response
+
+        assert last_exc is not None
+        raise last_exc
+
+    def close(self) -> None:
+        self._wrapped.close()
+
+
+def get_with_retry(
+    client: httpx.Client,
+    url: str,
+    *,
+    params: Mapping[str, str | int] | None = None,
+    max_retries: int = 2,
+    backoff_s: float = 0.25,
+) -> httpx.Response:
+    """Run client.get() retrying mid-body RemoteProtocolError, ReadError, or ReadTimeout."""
+    for attempt in range(max_retries + 1):
+        try:
+            return client.get(url, params=params)
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout):
+            if attempt >= max_retries:
+                raise
+            time.sleep(backoff_s * (2**attempt))
+    raise AssertionError("unreachable")
+
+
 def build_http_client(
     *,
     timeout_s: float = 30.0,
@@ -79,7 +152,9 @@ def build_http_client(
     auth: tuple[str, str] | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> httpx.Client:
-    effective_transport = transport if transport is not None else httpx.HTTPTransport(retries=3)
+    effective_transport = (
+        transport if transport is not None else RetryingTransport(httpx.HTTPTransport(retries=1))
+    )
     return httpx.Client(
         timeout=httpx.Timeout(timeout_s),
         headers={"User-Agent": user_agent},
