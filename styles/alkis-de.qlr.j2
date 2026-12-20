@@ -6,14 +6,14 @@
         <Option type="QString" name="alkis_de_srv_generated_at" value="{{ generated_at }}"/>
         <Option type="QString" name="alkis_de_srv_profile" value="{{ profile }}"/>
         <Option type="QString" name="alkis_de_srv_geodetic_crs" value="{{ vector_crs }}"/>
+        <Option type="QString" name="alkis_de_srv_coverage_url" value="{{ base_url }}/v1/coverage"/>
+        <Option type="QString" name="alkis_de_srv_attributions_url" value="{{ base_url }}/v1/attributions"/>
       </Option>
     </customproperties>
     {% if profile == "central" %}
     <layer-tree-layer id="alkis_de_mvt" name="ALKIS DE — Vector Tiles (Visual Overview, EPSG:3857)" providerKey="vectortile" checked="Qt::Checked" source="type=xyz&amp;url={{ base_url }}/tiles/mvt_alkis/%7Bz%7D/%7Bx%7D/%7By%7D&amp;zmin=4&amp;zmax=18&amp;styleUrl={{ base_url }}/v1/styles/alkis-cadastre.style.json"/>
     <layer-tree-layer id="alkis_de_oapif_flurstuecke" name="ALKIS DE — Flurstücke Exact ({{ vector_crs }}, ≤ 1:5000)" providerKey="WFS" checked="Qt::Checked" source="pagingEnabled='true' preferCoordinatesForWfsT11='false' restrictToRequestBBOX='1' srsname='{{ vector_crs }}' typename='flurstuecke' url='{{ base_url }}/ogc' version='auto'"/>
     <layer-tree-layer id="alkis_de_oapif_coverage" name="ALKIS DE — Coverage &amp; Attribution Status ({{ vector_crs }})" providerKey="WFS" checked="Qt::Unchecked" source="pagingEnabled='true' restrictToRequestBBOX='1' srsname='{{ vector_crs }}' typename='coverage_status' url='{{ base_url }}/ogc' version='auto'"/>
-    {% else %}
-    <layer-tree-layer id="alkis_de_lite_coverage" name="ALKIS DE — Coverage Matrix (JSON API)" providerKey="ogr" checked="Qt::Unchecked" source="{{ base_url }}/v1/coverage"/>
     {% endif %}
     <layer-tree-layer id="alkis_by_parzellarkarte_wmts" name="ALKIS BY — Parzellarkarte Raster Fallback (EPSG:25832, No Parcel Numbers)" providerKey="wms" checked="Qt::Checked" source="contextualWMSLegend=0&amp;crs=EPSG:25832&amp;dpiMode=7&amp;format=image/png&amp;layers=by_parzellarkarte_grau&amp;styles=default&amp;tileMatrixSet=utm32n&amp;url={{ base_url }}/raster/wmts/1.0.0/WMTSCapabilities.xml"/>
   </layer-tree-group>

@@ -18,6 +18,7 @@ from alkis_de_srv.normalize.pii import (
     CANONICAL_COLUMNS,
     PIIViolationError,
     assert_no_pii_columns,
+    assert_no_pii_payload,
     enforce_canonical_allowlist,
 )
 
@@ -27,6 +28,7 @@ __all__ = [
     "AxisOrderError",
     "PIIViolationError",
     "assert_no_pii_columns",
+    "assert_no_pii_payload",
     "check_within_state_bounds",
     "compute_label_point",
     "enforce_canonical_allowlist",

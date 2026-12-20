@@ -28,6 +28,7 @@ pytestmark = pytest.mark.unit
     "bad_col",
     [
         "eigentuemer",
+        "Eigentümer",
         "EigentuemerName",
         "owner_address",
         "grundbuchblatt",
@@ -41,6 +42,59 @@ pytestmark = pytest.mark.unit
 def test_zero_pii_gate_rejects_owner_columns(bad_col: str) -> None:
     with pytest.raises(PIIViolationError):
         assert_no_pii_columns(["flstkennz", "flaeche", bad_col])
+
+
+def test_zero_pii_gate_rejects_nested_owner_and_non_scalar_values() -> None:
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    nw_cfg = registry.states["05"]
+    poly = box(360000.0, 5650000.0, 360050.0, 5650050.0)
+
+    # Nested owner dict inside a benign-named field must fail closed
+    raw_nested = RawFeature(
+        properties={
+            "flstkennz": "051234001000010000__",
+            "gemarkung": {"owner": "TEST_MARKER"},
+            "oid": "DENW_NESTED",
+        },
+        geometry=poly,
+        source_crs="EPSG:25832",
+    )
+    with pytest.raises(PIIViolationError):
+        normalize_feature(raw_nested, layer=LayerName.FLURSTUECKE, land_code="05", state_cfg=nw_cfg)
+
+    # Even a non-PII nested dict must never be silently stringified into a scalar text column
+    raw_dict = RawFeature(
+        properties={
+            "flstkennz": "051234001000010000__",
+            "gemarkung": {"nested_code": "123"},
+            "oid": "DENW_DICT",
+        },
+        geometry=poly,
+        source_crs="EPSG:25832",
+    )
+    with pytest.raises(PIIViolationError):
+        normalize_feature(raw_dict, layer=LayerName.FLURSTUECKE, land_code="05", state_cfg=nw_cfg)
+
+
+def test_bkg_vg250_mapper_filters_out_other_states() -> None:
+    from alkis_de_srv.models import SchemaMapperKind
+
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    st_cfg = registry.states["15"]
+    bavaria_feat = RawFeature(
+        properties={"sn_l": "09", "ags": "09162000", "ade": 4, "gen": "München"},
+        geometry=box(690000.0, 5335000.0, 691000.0, 5336000.0),
+        source_crs="EPSG:25832",
+        feature_type="vg250_krs",
+    )
+    row, _ = normalize_feature(
+        bavaria_feat,
+        layer=LayerName.VERWALTUNGSEINHEITEN,
+        land_code="15",
+        state_cfg=st_cfg,
+        mapper=SchemaMapperKind.BKG_VG250,
+    )
+    assert row is None
 
 
 def test_canonical_allowlist_rejects_extra_columns() -> None:

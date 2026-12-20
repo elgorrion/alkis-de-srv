@@ -36,7 +36,7 @@ from alkis_de_srv.models import (
     StateCoverageResponse,
     StatusResponse,
 )
-from alkis_de_srv.normalize import normalize_batch, reproject_geometry
+from alkis_de_srv.normalize import PIIViolationError, normalize_batch, reproject_geometry
 
 
 def _parse_bbox_25832(bbox_str: str, crs: str) -> tuple[float, float, float, float]:
@@ -454,6 +454,16 @@ def create_app(
         limit: int = Query(200, ge=1, le=1000),
     ) -> JSONResponse:
         bbox_25832 = _parse_bbox_25832(bbox, crs)
+        area_km2 = ((bbox_25832[2] - bbox_25832[0]) * (bbox_25832[3] - bbox_25832[1])) / 1_000_000.0
+        if area_km2 > cfg.live_proxy_max_bbox_km2:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Requested bbox area {area_km2:.2f} km² exceeds live proxy cap "
+                    f"of {cfg.live_proxy_max_bbox_km2:.2f} km² "
+                    "(zoom in to avoid upstream WFS truncation)."
+                ),
+            )
         codes = (
             [land_code.zfill(2)] if land_code else _intersecting_states_from_bboxes(reg, bbox_25832)
         )
@@ -493,13 +503,19 @@ def create_app(
                     status_code=502, detail=f"Upstream WFS error ({code}): {exc}"
                 ) from exc
 
-            norm = normalize_batch(
-                raw_feats,
-                layer=layer,
-                land_code=code,
-                state_cfg=st_cfg,
-                enforce_state_bounds=False,
-            )
+            try:
+                norm = normalize_batch(
+                    raw_feats,
+                    layer=layer,
+                    land_code=code,
+                    state_cfg=st_cfg,
+                    enforce_state_bounds=False,
+                )
+            except PIIViolationError as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Zero-PII gate blocked upstream payload ({code}): {exc}",
+                ) from exc
             for row in norm.rows:
                 geom = row.pop("geom")
                 row.pop("label_pt", None)

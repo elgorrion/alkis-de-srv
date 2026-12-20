@@ -12,6 +12,7 @@ from typing import Any, LiteralString, cast
 
 import psycopg
 from psycopg import sql
+from shapely import from_wkb
 from shapely.geometry.base import BaseGeometry
 
 from alkis_de_srv.config import LayerSourceConfig, StateSourceConfig
@@ -124,7 +125,11 @@ def apply_migrations(conn: psycopg.Connection[Any], sql_dir: Path = Path("sql"))
 
 
 def sweep_orphan_old_tables(conn: psycopg.Connection[Any]) -> list[str]:
-    """Drop any detached orphaned public.*_old_* tables left behind by a prior crash."""
+    """Drop only detached alkis-de-srv partition backups matching canonical *_old_<hex8> names."""
+    pattern = (
+        "^(flurstuecke|gebaeude|nutzung|katasterbezirke|verwaltungseinheiten)"
+        "_(0[1-9]|1[0-6])_old_[0-9a-f]{8}$"
+    )
     dropped: list[str] = []
     with conn.cursor() as cur:
         cur.execute(
@@ -134,11 +139,12 @@ def sweep_orphan_old_tables(conn: psycopg.Connection[Any]) -> list[str]:
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = 'public'
               AND c.relkind = 'r'
-              AND c.relname LIKE '%\\_old\\_%' ESCAPE '\\'
+              AND c.relname ~ %s
               AND NOT EXISTS (
                   SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid
               )
-            """
+            """,
+            (pattern,),
         )
         names = [row[0] for row in cur.fetchall()]
         for name in names:
@@ -146,6 +152,131 @@ def sweep_orphan_old_tables(conn: psycopg.Connection[Any]) -> list[str]:
             dropped.append(name)
     conn.commit()
     return dropped
+
+
+def load_reference_boundary(conn: psycopg.Connection[Any], land_code: str) -> BaseGeometry | None:
+    """Load official VG250 state boundary polygon from meta.state_boundaries when available."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT ST_AsBinary(geom) FROM meta.state_boundaries WHERE land_code = %s",
+            (land_code,),
+        )
+        row = cur.fetchone()
+    conn.commit()
+    if row and row[0] is not None:
+        return from_wkb(bytes(row[0]))
+    return None
+
+
+def record_run_start(
+    conn: psycopg.Connection[Any],
+    *,
+    run_id: uuid.UUID,
+    land_code: str,
+    layer: LayerName,
+    etag_or_hash: str | None = None,
+) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO meta.ingestion_runs (
+                run_id, land_code, layer_name, started_at, status, etag_or_hash
+            ) VALUES (%s, %s, %s, %s, 'running', %s)
+            ON CONFLICT (run_id) DO UPDATE SET
+                etag_or_hash = COALESCE(EXCLUDED.etag_or_hash, meta.ingestion_runs.etag_or_hash)
+            """,
+            (run_id, land_code, str(layer), datetime.now(UTC), etag_or_hash),
+        )
+    conn.commit()
+
+
+def record_run_failure(
+    conn: psycopg.Connection[Any],
+    *,
+    run_id: uuid.UUID,
+    land_code: str,
+    layer: LayerName,
+    state_cfg: StateSourceConfig,
+    layer_cfg: LayerSourceConfig,
+    license_url: str | None,
+    source_mode: SourceMode,
+    prev_count: int,
+    rows_invalid_fixed: int,
+    duration_s: float,
+    error_detail: str,
+) -> None:
+    """Persist failed run audit + state_layer_status without touching live feature counts."""
+    safe_invalid_fixed = max(0, int(rows_invalid_fixed))
+    now = datetime.now(UTC)
+    layer_str = str(layer)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO meta.state_layer_status (
+                land_code, layer_name, capability_class, source_mode,
+                last_attempt_at, last_status, last_error, feature_count,
+                source_url, license_id, license_url, attribution_text
+            ) VALUES (
+                %s, %s, %s::meta.capability_class, %s,
+                %s, 'failed', %s, %s,
+                %s, %s, %s, %s
+            )
+            ON CONFLICT (land_code, layer_name) DO UPDATE SET
+                last_attempt_at = EXCLUDED.last_attempt_at,
+                last_status = 'failed',
+                last_error = EXCLUDED.last_error
+            """,
+            (
+                land_code,
+                layer_str,
+                str(layer_cfg.capability),
+                str(source_mode),
+                now,
+                error_detail,
+                prev_count,
+                layer_cfg.url,
+                state_cfg.license_id,
+                license_url,
+                state_cfg.rendered_attribution(),
+            ),
+        )
+        cur.execute(
+            """
+            UPDATE meta.ingestion_runs
+            SET finished_at = %s,
+                status = 'failed',
+                rows_invalid_fixed = %s,
+                duration_s = %s,
+                error_detail = %s
+            WHERE run_id = %s
+            """,
+            (now, safe_invalid_fixed, duration_s, error_detail, run_id),
+        )
+    conn.commit()
+
+
+def ensure_live_partition_reattached(
+    conn: psycopg.Connection[Any],
+    *,
+    layer_str: str,
+    partition_name: str,
+    land_code: str,
+) -> None:
+    """Re-attach an existing live partition if a failure occurred after DETACH CONCURRENTLY."""
+    if _table_exists(conn, "public", partition_name) and not _partition_is_attached(
+        conn, layer_str, partition_name
+    ):
+        with conn.cursor() as cur:
+            cur.execute(
+                sql.SQL(
+                    "ALTER TABLE public.{} ATTACH PARTITION public.{} FOR VALUES IN ({})"
+                ).format(
+                    sql.Identifier(layer_str),
+                    sql.Identifier(partition_name),
+                    sql.Literal(land_code),
+                )
+            )
+        conn.commit()
 
 
 def _previous_feature_count(conn: psycopg.Connection[Any], land_code: str, layer: LayerName) -> int:
@@ -263,41 +394,44 @@ def ingest_rows_into_partition(
     rows_invalid_fixed: int = 0,
     etag_or_hash: str | None = None,
     source_mode: SourceMode = SourceMode.CENTRAL_POSTGIS,
-    allow_deduplicate: bool = True,
+    allow_deduplicate: bool = False,
     enforce_state_bounds: bool = True,
     force_fail_before_swap: bool = False,
+    force_fail_after_detach: bool = False,
+    run_id: uuid.UUID | None = None,
 ) -> PartitionSwapResult:
     """Stage normalized rows, run quality gates, build indexes, and atomically swap partition.
 
-    On any error, drops staging table, records failed status in meta.*, and leaves the
-    existing live partition completely untouched.
+    On any error (including after DETACH CONCURRENTLY), drops the staging table, restores
+    live partition attachment if detached, records failed status in meta.*, and leaves live
+    data intact.
     """
     started_wall = time.monotonic()
-    run_id = uuid.uuid4()
-    run_short = run_id.hex[:8]
+    effective_run_id = run_id or uuid.uuid4()
+    run_short = effective_run_id.hex[:8]
     layer_str = str(layer)
     staging_name = f"{layer_str}_{land_code}_{run_short}"
     partition_name = f"{layer_str}_{land_code}"
     old_name = f"{layer_str}_{land_code}_old_{run_short}"
+    detached_live = False
 
     sweep_orphan_old_tables(conn)
-
-    # Record run start
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO meta.ingestion_runs (
-                run_id, land_code, layer_name, started_at, status, etag_or_hash
-            ) VALUES (%s, %s, %s, %s, 'running', %s)
-            """,
-            (run_id, land_code, layer_str, datetime.now(UTC), etag_or_hash),
-        )
-    conn.commit()
+    record_run_start(
+        conn,
+        run_id=effective_run_id,
+        land_code=land_code,
+        layer=layer,
+        etag_or_hash=etag_or_hash,
+    )
 
     prev_count = _previous_feature_count(conn, land_code, layer)
+    ref_boundary = load_reference_boundary(conn, land_code) if enforce_state_bounds else None
     cols = LAYER_COLUMN_ORDER[layer]
 
     try:
+        if rows_invalid_fixed < 0:
+            raise ValueError(f"rows_invalid_fixed must be >= 0, got {rows_invalid_fixed}")
+
         validated_rows, _report = run_quality_gates(
             rows,
             layer=layer,
@@ -307,6 +441,7 @@ def ingest_rows_into_partition(
             min_retention_ratio=layer_cfg.min_retention_ratio,
             allow_deduplicate=allow_deduplicate,
             enforce_state_bounds=enforce_state_bounds,
+            reference_boundary=ref_boundary,
         )
 
         # 1. Create staging table matching parent columns/constraints (excluding indexes)
@@ -346,6 +481,7 @@ def ingest_rows_into_partition(
                             "ALTER TABLE public.{} DETACH PARTITION public.{} CONCURRENTLY"
                         ).format(sql.Identifier(layer_str), sql.Identifier(partition_name))
                     )
+                detached_live = True
             finally:
                 conn.autocommit = prev_autocommit
 
@@ -381,6 +517,10 @@ def ingest_rows_into_partition(
                     sql.Literal(land_code),
                 )
             )
+            if force_fail_after_detach:
+                raise RuntimeError(
+                    "Intentional post-detach failure injected for re-attach recovery verification"
+                )
             cur.execute(
                 """
                 INSERT INTO meta.state_layer_status (
@@ -433,8 +573,9 @@ def ingest_rows_into_partition(
                     duration_s = %s
                 WHERE run_id = %s
                 """,
-                (now, len(validated_rows), rows_invalid_fixed, duration_s, run_id),
+                (now, len(validated_rows), rows_invalid_fixed, duration_s, effective_run_id),
             )
+        detached_live = False
 
         # 5. Post-commit cleanup of detached old partition
         with conn.cursor() as cur:
@@ -442,7 +583,7 @@ def ingest_rows_into_partition(
         conn.commit()
 
         return PartitionSwapResult(
-            run_id=run_id,
+            run_id=effective_run_id,
             land_code=land_code,
             layer=layer,
             status="ok",
@@ -454,56 +595,36 @@ def ingest_rows_into_partition(
     except Exception as exc:
         conn.rollback()
         duration_s = time.monotonic() - started_wall
-        now = datetime.now(UTC)
         err_msg = f"{type(exc).__name__}: {exc}"
 
         with conn.cursor() as cur:
             cur.execute(
                 sql.SQL("DROP TABLE IF EXISTS staging.{}").format(sql.Identifier(staging_name))
             )
-            cur.execute(
-                """
-                INSERT INTO meta.state_layer_status (
-                    land_code, layer_name, capability_class, source_mode,
-                    last_attempt_at, last_status, last_error, feature_count,
-                    source_url, license_id, license_url, attribution_text
-                ) VALUES (
-                    %s, %s, %s::meta.capability_class, %s,
-                    %s, 'failed', %s, %s,
-                    %s, %s, %s, %s
-                )
-                ON CONFLICT (land_code, layer_name) DO UPDATE SET
-                    last_attempt_at = EXCLUDED.last_attempt_at,
-                    last_status = 'failed',
-                    last_error = EXCLUDED.last_error
-                """,
-                (
-                    land_code,
-                    layer_str,
-                    str(layer_cfg.capability),
-                    str(source_mode),
-                    now,
-                    err_msg,
-                    prev_count,
-                    layer_cfg.url,
-                    state_cfg.license_id,
-                    license_url,
-                    state_cfg.rendered_attribution(),
-                ),
-            )
-            cur.execute(
-                """
-                UPDATE meta.ingestion_runs
-                SET finished_at = %s,
-                    status = 'failed',
-                    rows_invalid_fixed = %s,
-                    duration_s = %s,
-                    error_detail = %s
-                WHERE run_id = %s
-                """,
-                (now, rows_invalid_fixed, duration_s, err_msg, run_id),
-            )
         conn.commit()
+
+        if detached_live:
+            ensure_live_partition_reattached(
+                conn,
+                layer_str=layer_str,
+                partition_name=partition_name,
+                land_code=land_code,
+            )
+
+        record_run_failure(
+            conn,
+            run_id=effective_run_id,
+            land_code=land_code,
+            layer=layer,
+            state_cfg=state_cfg,
+            layer_cfg=layer_cfg,
+            license_url=license_url,
+            source_mode=source_mode,
+            prev_count=prev_count,
+            rows_invalid_fixed=rows_invalid_fixed,
+            duration_s=duration_s,
+            error_detail=err_msg,
+        )
         raise
 
 

@@ -205,7 +205,7 @@ class PagedWfsAdapter(SourceAdapter):
         self,
         *,
         page_size: int = 5_000,
-        max_pages: int = 500,
+        max_pages: int | None = None,
         max_features: int | None = None,
         prefer_json: bool = True,
         timeout_s: float = 60.0,
@@ -246,7 +246,9 @@ class PagedWfsAdapter(SourceAdapter):
             for ftype in feature_types:
                 start_index = 0
                 use_json = self.prefer_json
-                for _ in range(self.max_pages):
+                page_num = 0
+                while self.max_pages is None or page_num < self.max_pages:
+                    page_num += 1
                     remaining = (
                         self.max_features - yielded_total
                         if self.max_features is not None
@@ -289,9 +291,12 @@ class PagedWfsAdapter(SourceAdapter):
                             return
                     returned = page.number_returned
                     start_index += returned
-                    if returned == 0 or returned < req_count:
+                    if returned == 0:
                         break
-                    if page.number_matched is not None and start_index >= page.number_matched:
+                    if page.number_matched is not None:
+                        if start_index >= page.number_matched:
+                            break
+                    elif returned < req_count:
                         break
 
 

@@ -59,6 +59,7 @@ def run_quality_gates(
     min_retention_ratio: float = 0.90,
     allow_deduplicate: bool = False,
     enforce_state_bounds: bool = True,
+    reference_boundary: Any | None = None,
 ) -> tuple[list[dict[str, Any]], QualityGateReport]:
     """Run all 4 staging quality gates; fail-closed on any violation.
 
@@ -105,7 +106,9 @@ def run_quality_gates(
             raise QualityGateError(
                 f"Row {idx} ({pk}) failed geometry gate: expected valid non-empty MultiPolygon"
             )
-        if enforce_state_bounds and not check_within_state_bounds(geom, state_cfg.bbox_25832):
+        if enforce_state_bounds and not check_within_state_bounds(
+            geom, state_cfg.bbox_25832, reference_boundary=reference_boundary
+        ):
             raise QualityGateError(
                 f"Row {idx} ({pk}) fell outside state {land_code} bounds {state_cfg.bbox_25832}: "
                 f"{geom.bounds}"

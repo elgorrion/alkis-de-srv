@@ -14,8 +14,14 @@ import pytest
 from pyproj import Transformer
 from shapely.geometry import box
 
-from alkis_de_srv.config import load_sources_registry
-from alkis_de_srv.ingest.swap import ingest_rows_into_partition, seed_metadata_from_registry
+from alkis_de_srv.config import AppSettings, load_sources_registry
+from alkis_de_srv.ingest.gates import QualityGateError
+from alkis_de_srv.ingest.runner import ingest_state_layer, run_sql_derived_layer
+from alkis_de_srv.ingest.swap import (
+    ingest_rows_into_partition,
+    seed_metadata_from_registry,
+    sweep_orphan_old_tables,
+)
 from alkis_de_srv.models import LayerName, RawFeature
 from alkis_de_srv.normalize import normalize_batch
 
@@ -72,7 +78,7 @@ def test_full_central_stack_swap_isolation_mvt_oapif_and_bavaria_wmts() -> None:
         )
         assert res_ni.status == "ok" and res_ni.rows_staged == 1
 
-        # 2. Intentional failure BEFORE swap on state 03 MUST preserve the live partition untouched!
+        # 2. Intentional failures (pre-swap, post-detach, negative invalid count) preserve live 03!
         with pytest.raises(RuntimeError, match="Intentional pre-swap failure"):
             ingest_rows_into_partition(
                 conn,
@@ -84,16 +90,87 @@ def test_full_central_stack_swap_isolation_mvt_oapif_and_bavaria_wmts() -> None:
                 force_fail_before_swap=True,
             )
 
+        with pytest.raises(RuntimeError, match="Intentional post-detach failure"):
+            ingest_rows_into_partition(
+                conn,
+                rows=ni_norm.rows,
+                land_code="03",
+                layer=LayerName.FLURSTUECKE,
+                state_cfg=registry.states["03"],
+                layer_cfg=registry.states["03"].layers[LayerName.FLURSTUECKE],
+                force_fail_after_detach=True,
+            )
+
+        with pytest.raises(ValueError, match="rows_invalid_fixed must be >= 0"):
+            ingest_rows_into_partition(
+                conn,
+                rows=ni_norm.rows,
+                land_code="03",
+                layer=LayerName.FLURSTUECKE,
+                state_cfg=registry.states["03"],
+                layer_cfg=registry.states["03"].layers[LayerName.FLURSTUECKE],
+                rows_invalid_fixed=-1,
+            )
+
         with conn.cursor() as cur:
             cur.execute("SELECT count(*) FROM public.flurstuecke WHERE land_code = '03'")
             row = cur.fetchone()
             assert row is not None and row[0] == 1
+            cur.execute(
+                "SELECT count(*) FROM pg_inherits WHERE inhparent = 'public.flurstuecke'::regclass"
+            )
+            att_row = cur.fetchone()
+            assert att_row is not None and att_row[0] == 16
+            cur.execute("SELECT count(*) FROM pg_tables WHERE schemaname = 'staging'")
+            stg_row = cur.fetchone()
+            assert stg_row is not None and stg_row[0] == 0
             cur.execute(
                 "SELECT last_status, last_success_at IS NOT NULL "
                 "FROM meta.state_layer_status WHERE land_code='03' AND layer_name='flurstuecke'"
             )
             st_row = cur.fetchone()
             assert st_row == ("failed", True)
+
+        # 2b (D5): Fetch failure (HTTP 503) and empty sql_derived run both record audit failures
+        with pytest.raises(httpx.HTTPStatusError):
+            ingest_state_layer(
+                conn,
+                land_code="05",
+                layer=LayerName.FLURSTUECKE,
+                registry=registry,
+                settings=AppSettings(),
+                transport=httpx.MockTransport(lambda _r: httpx.Response(503)),
+            )
+        with pytest.raises(QualityGateError, match="produced 0 rows"):
+            run_sql_derived_layer(
+                conn, land_code="15", layer=LayerName.KATASTERBEZIRKE, registry=registry
+            )
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status FROM meta.ingestion_runs "
+                "WHERE land_code='05' AND layer_name='flurstuecke' ORDER BY started_at DESC LIMIT 1"
+            )
+            assert cur.fetchone() == ("failed",)
+            cur.execute(
+                "SELECT status FROM meta.ingestion_runs "
+                "WHERE land_code='15' AND layer_name='katasterbezirke' "
+                "ORDER BY started_at DESC LIMIT 1"
+            )
+            assert cur.fetchone() == ("failed",)
+
+        # 2c (D6): Orphan sweep ignores unrelated *_old_* tables and drops only canonical backups
+        with conn.cursor() as cur:
+            cur.execute("CREATE TABLE IF NOT EXISTS public.survey_old_notes (id int)")
+            cur.execute("CREATE TABLE IF NOT EXISTS public.flurstuecke_03_old_deadbeef (id int)")
+        conn.commit()
+        dropped = sweep_orphan_old_tables(conn)
+        assert "flurstuecke_03_old_deadbeef" in dropped
+        assert "survey_old_notes" not in dropped
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('public.survey_old_notes')")
+            assert cur.fetchone() == ("survey_old_notes",)
+            cur.execute("DROP TABLE public.survey_old_notes")
+        conn.commit()
 
         # 3. Also load an adjacent EPSG:25833 Brandenburg parcel right across the border
         tr_to_33 = Transformer.from_crs("EPSG:25832", "EPSG:25833", always_xy=True)

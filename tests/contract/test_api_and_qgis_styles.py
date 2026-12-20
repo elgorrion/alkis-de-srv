@@ -32,6 +32,9 @@ def test_central_qgis_qlr_style_and_qml_xml_are_valid() -> None:
     assert qlr_resp.headers["x-alkis-geodetic-datum"] == "ETRS89"
     root = ET.fromstring(qlr_resp.content)
     assert root.tag == "qlr"
+    tree_ids = {el.attrib["id"] for el in root.findall(".//layer-tree-layer")}
+    map_ids = {el.text for el in root.findall(".//maplayers/maplayer/id") if el.text}
+    assert tree_ids == map_ids and len(tree_ids) == 4
     qlr_text = qlr_resp.text
     assert "https://alkis.example.org/cadastre/tiles/mvt_alkis/" in qlr_text
     assert "https://alkis.example.org/cadastre/ogc" in qlr_text
@@ -127,10 +130,13 @@ def test_lite_profile_qlr_coverage_attributions_and_live_bbox_guard() -> None:
         )
     )
 
-    # QLR in lite profile MUST NOT emit broken /tiles or /ogc URLs
+    # QLR in lite profile MUST NOT emit broken /tiles or /ogc URLs and tree IDs == maplayer IDs
     qlr = client.get("/v1/qgis/alkis-de.qlr")
     assert qlr.status_code == 200
-    ET.fromstring(qlr.content)
+    lite_root = ET.fromstring(qlr.content)
+    lite_tree_ids = {el.attrib["id"] for el in lite_root.findall(".//layer-tree-layer")}
+    lite_map_ids = {el.text for el in lite_root.findall(".//maplayers/maplayer/id") if el.text}
+    assert lite_tree_ids == lite_map_ids == {"alkis_by_parzellarkarte_wmts"}
     assert "/tiles/" not in qlr.text
     assert "/ogc" not in qlr.text
     assert "/raster/wmts/1.0.0/WMTSCapabilities.xml" in qlr.text
@@ -150,12 +156,18 @@ def test_lite_profile_qlr_coverage_attributions_and_live_bbox_guard() -> None:
     assert "09" in codes
     assert "Bayerische Vermessungsverwaltung" in attr["combined_notice"]
 
-    # Oversized bbox (> 25 km^2) is rejected with HTTP 400
+    # Oversized bbox (> 25 km^2) is rejected with HTTP 400 (even for Bavaria raster-only state 09!)
     too_big = client.get(
         "/v1/live/features/flurstuecke?bbox=350000,5640000,370000,5660000&land_code=05"
     )
     assert too_big.status_code == 400
     assert "exceeds live proxy cap" in too_big.json()["detail"]
+
+    too_big_by = client.get(
+        "/v1/live/features/flurstuecke?bbox=680000,5330000,690000,5340000&land_code=09"
+    )
+    assert too_big_by.status_code == 400
+    assert "exceeds live proxy cap" in too_big_by.json()["detail"]
 
     # Bounded small bbox succeeds and tags source_mode=live_upstream
     ok_resp = client.get(
@@ -167,3 +179,53 @@ def test_lite_profile_qlr_coverage_attributions_and_live_bbox_guard() -> None:
     assert fc["source_mode"] == "live_upstream"
     assert fc["numberReturned"] == 1
     assert fc["features"][0]["properties"]["flstkennz"] == "051234001000010000__"
+
+
+def test_live_proxy_blocks_nested_owner_payload_with_502() -> None:
+    def pii_wfs(_request: httpx.Request) -> httpx.Response:
+        body = json.dumps(
+            {
+                "type": "FeatureCollection",
+                "numberReturned": 1,
+                "features": [
+                    {
+                        "type": "Feature",
+                        "id": "DENW_PII_1",
+                        "properties": {
+                            "flstkennz": "051234001000010000__",
+                            "gemarkung": {"owner": "TEST_MARKER"},
+                            "oid": "DENW_PII_1",
+                        },
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [
+                                [
+                                    [360000, 5650000],
+                                    [360025, 5650000],
+                                    [360025, 5650020],
+                                    [360000, 5650020],
+                                    [360000, 5650000],
+                                ]
+                            ],
+                        },
+                    }
+                ],
+            }
+        )
+        return httpx.Response(200, text=body, headers={"content-type": "application/geo+json"})
+
+    settings = AppSettings(alkis_profile=DeploymentProfile.LITE, styles_dir=Path("styles"))
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    client = TestClient(
+        create_app(
+            settings=settings,
+            registry=registry,
+            live_transport=httpx.MockTransport(pii_wfs),
+        )
+    )
+    resp = client.get(
+        "/v1/live/features/flurstuecke?bbox=360000,5650000,360500,5650500&land_code=05"
+    )
+    assert resp.status_code == 502
+    assert "TEST_MARKER" not in resp.text
+    assert "Zero-PII" in resp.json()["detail"]

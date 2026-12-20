@@ -182,6 +182,26 @@ def discover_bulk_urls(
     return list(dict.fromkeys(urljoin(index_url, h) for h in hrefs))
 
 
+def _conditional_headers_for_token(token: str | None) -> dict[str, str]:
+    if not token:
+        return {}
+    if token.startswith("etag:"):
+        return {"If-None-Match": token[5:]}
+    if token.startswith("lm:"):
+        return {"If-Modified-Since": token[3:]}
+    if token.startswith("sha256:"):
+        return {}
+    return {"If-None-Match": token}
+
+
+def _response_version_token(resp: httpx.Response) -> str:
+    if etag := resp.headers.get("etag"):
+        return f"etag:{etag}"
+    if lm := resp.headers.get("last-modified"):
+        return f"lm:{lm}"
+    return f"sha256:{hashlib.sha256(resp.content).hexdigest()}"
+
+
 class BulkGpkgIndexAdapter(SourceAdapter):
     """Streams GPKG or GPKG-in-ZIP archives with index + per-archive ETag/Last-Modified caching."""
 
@@ -204,20 +224,15 @@ class BulkGpkgIndexAdapter(SourceAdapter):
         self,
         client: httpx.Client,
         archive_url: str,
-    ) -> tuple[Path | None, bytes | None, str, bool]:
+    ) -> tuple[Path | None, bytes | None, str]:
         """Download archive_url using per-archive ETag/Last-Modified cache when cache_dir is set.
 
-        Returns (cached_path_or_none, raw_bytes_or_none, version_token, was_changed).
+        Returns (cached_path_or_none, raw_bytes_or_none, version_token).
         """
         if self.cache_dir is None:
             resp = client.get(archive_url)
             resp.raise_for_status()
-            token = (
-                resp.headers.get("etag")
-                or resp.headers.get("last-modified")
-                or hashlib.sha256(resp.content[:4096]).hexdigest()
-            )
-            return None, resp.content, token, True
+            return None, resp.content, _response_version_token(resp)
 
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         url_hash = hashlib.sha256(archive_url.encode("utf-8")).hexdigest()[:16]
@@ -239,19 +254,20 @@ class BulkGpkgIndexAdapter(SourceAdapter):
 
         resp = client.get(archive_url, headers=req_headers)
         if resp.status_code == 304 and data_path.exists():
-            token = (
-                cached_meta.get("etag")
-                or cached_meta.get("last_modified")
-                or cached_meta.get("sha256", "cached")
-            )
-            return data_path, None, token, False
+            if cached_meta.get("etag"):
+                token = f"etag:{cached_meta['etag']}"
+            elif cached_meta.get("last_modified"):
+                token = f"lm:{cached_meta['last_modified']}"
+            else:
+                token = f"sha256:{cached_meta.get('sha256', '')}"
+            return data_path, None, token
 
         resp.raise_for_status()
         tmp_path = data_path.with_suffix(f"{suffix}.tmp")
         tmp_path.write_bytes(resp.content)
         tmp_path.replace(data_path)
 
-        content_hash = hashlib.sha256(resp.content[:4096]).hexdigest()
+        content_hash = hashlib.sha256(resp.content).hexdigest()
         new_meta = {
             "url": archive_url,
             "etag": resp.headers.get("etag", ""),
@@ -259,8 +275,7 @@ class BulkGpkgIndexAdapter(SourceAdapter):
             "sha256": content_hash,
         }
         meta_path.write_text(json.dumps(new_meta), encoding="utf-8")
-        token = new_meta["etag"] or new_meta["last_modified"] or content_hash
-        return data_path, None, token, True
+        return data_path, None, _response_version_token(resp)
 
     def fetch_all(
         self,
@@ -275,7 +290,7 @@ class BulkGpkgIndexAdapter(SourceAdapter):
             raise AdapterError(f"BulkGpkgIndexAdapter requires url for {land_code}/{layer}")
 
         auth = resolve_basic_auth(layer_cfg.env_basic_auth) if layer_cfg.env_basic_auth else None
-        headers = {"If-None-Match": previous_etag} if previous_etag else {}
+        headers = _conditional_headers_for_token(previous_etag)
         with build_http_client(
             timeout_s=self.timeout_s,
             user_agent=self.user_agent,
@@ -287,13 +302,9 @@ class BulkGpkgIndexAdapter(SourceAdapter):
                 if resp.status_code == 304:
                     return FetchBatch(skipped_unchanged=True, etag_or_hash=previous_etag)
                 resp.raise_for_status()
-                etag = (
-                    resp.headers.get("etag")
-                    or resp.headers.get("last-modified")
-                    or hashlib.sha256(resp.content[:4096]).hexdigest()
-                )
-                if previous_etag and etag == previous_etag:
-                    return FetchBatch(skipped_unchanged=True, etag_or_hash=etag)
+                token = _response_version_token(resp)
+                if previous_etag and token == previous_etag:
+                    return FetchBatch(skipped_unchanged=True, etag_or_hash=token)
                 features = self._collect_bounded(
                     self._read_downloaded_bytes(
                         resp.content,
@@ -303,34 +314,33 @@ class BulkGpkgIndexAdapter(SourceAdapter):
                         max_features=self.max_features,
                     )
                 )
-                return FetchBatch(features=features, etag_or_hash=etag)
+                return FetchBatch(features=features, etag_or_hash=token)
 
-            idx_resp = client.get(layer_cfg.url, headers=headers)
-            if idx_resp.status_code == 304:
-                return FetchBatch(skipped_unchanged=True, etag_or_hash=previous_etag)
+            idx_resp = client.get(layer_cfg.url)
             idx_resp.raise_for_status()
 
             urls = discover_bulk_urls(
                 layer_cfg.url, idx_resp.content, idx_resp.headers.get("content-type", "")
             )
+            if not urls:
+                raise AdapterError(
+                    f"Bulk index at {layer_cfg.url} returned 0 archive URLs for {land_code}/{layer}"
+                )
             if self.max_archives is not None:
                 urls = urls[: self.max_archives]
 
             archive_entries: list[tuple[Path | None, bytes | None, str]] = []
             archive_tokens: list[str] = []
-            any_changed = False
             for archive_url in urls:
                 suffix = Path(archive_url.split("?", 1)[0]).suffix.lower() or ".zip"
-                c_path, c_bytes, token, changed = self._fetch_archive_with_cache(
-                    client, archive_url
-                )
+                c_path, c_bytes, token = self._fetch_archive_with_cache(client, archive_url)
                 archive_entries.append((c_path, c_bytes, suffix))
                 archive_tokens.append(f"{archive_url}={token}")
-                if changed:
-                    any_changed = True
 
-            combined_etag = hashlib.sha256("\n".join(archive_tokens).encode("utf-8")).hexdigest()
-            if previous_etag and (combined_etag == previous_etag or not any_changed):
+            combined_etag = (
+                "sha256:" + hashlib.sha256("\n".join(archive_tokens).encode("utf-8")).hexdigest()
+            )
+            if previous_etag and combined_etag == previous_etag:
                 return FetchBatch(skipped_unchanged=True, etag_or_hash=combined_etag)
 
             features: list[RawFeature] = []

@@ -13,12 +13,18 @@ from psycopg import sql
 
 from alkis_de_srv.adapters import SqlDerivedAdapter, create_adapter
 from alkis_de_srv.config import AppSettings, SourcesRegistry
+from alkis_de_srv.ingest.gates import QualityGateError
 from alkis_de_srv.ingest.swap import (
     PartitionSwapResult,
     _build_staging_indexes,
     _partition_is_attached,
+    _previous_feature_count,
     _table_exists,
+    ensure_live_partition_reattached,
     ingest_rows_into_partition,
+    load_reference_boundary,
+    record_run_failure,
+    record_run_start,
     sweep_orphan_old_tables,
 )
 from alkis_de_srv.models import AdapterKind, CapabilityClass, LayerName, SourceMode
@@ -32,7 +38,7 @@ def run_sql_derived_layer(
     layer: LayerName,
     registry: SourcesRegistry,
 ) -> PartitionSwapResult:
-    """Execute SQL-derived layer build (e.g. Sachsen-Anhalt '15' katasterbezirke union)."""
+    """Execute SQL-derived layer build with audit trail, empty/retention gates, and recovery."""
     state_cfg = registry.states[land_code]
     layer_cfg = state_cfg.layers[layer]
     if layer != LayerName.KATASTERBEZIRKE:
@@ -45,104 +51,176 @@ def run_sql_derived_layer(
     staging_name = f"{layer_str}_{land_code}_{run_short}"
     partition_name = f"{layer_str}_{land_code}"
     old_name = f"{layer_str}_{land_code}_old_{run_short}"
+    license_url = registry.license_url_for(state_cfg.license_id)
+    detached_live = False
 
     sweep_orphan_old_tables(conn)
-    with conn.cursor() as cur:
-        cur.execute(
-            sql.SQL(
-                "CREATE TABLE staging.{} (LIKE public.{} INCLUDING DEFAULTS INCLUDING CONSTRAINTS)"
-            ).format(sql.Identifier(staging_name), sql.Identifier(layer_str))
-        )
-        union_sql = SqlDerivedAdapter.build_katasterbezirke_union_sql(
-            land_code=land_code, staging_name=staging_name
-        )
-        cur.execute(union_sql)
-        cur.execute(sql.SQL("SELECT count(*) FROM staging.{}").format(sql.Identifier(staging_name)))
-        row = cur.fetchone()
-        staged_count = int(row[0]) if row else 0
-        _build_staging_indexes(cur, layer=layer, staging_name=staging_name, land_code=land_code)
-    conn.commit()
+    record_run_start(conn, run_id=run_id, land_code=land_code, layer=layer)
+    prev_count = _previous_feature_count(conn, land_code, layer)
 
-    attached = _partition_is_attached(conn, layer_str, partition_name)
-    conn.commit()
-    if attached:
-        prev_ac = conn.autocommit
-        conn.autocommit = True
-        try:
-            with conn.cursor() as cur:
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                sql.SQL(
+                    "CREATE TABLE staging.{} "
+                    "(LIKE public.{} INCLUDING DEFAULTS INCLUDING CONSTRAINTS)"
+                ).format(sql.Identifier(staging_name), sql.Identifier(layer_str))
+            )
+            union_sql = SqlDerivedAdapter.build_katasterbezirke_union_sql(
+                land_code=land_code, staging_name=staging_name
+            )
+            cur.execute(union_sql)
+            cur.execute(
+                sql.SQL("SELECT count(*) FROM staging.{}").format(sql.Identifier(staging_name))
+            )
+            row = cur.fetchone()
+            staged_count = int(row[0]) if row else 0
+            if staged_count == 0:
+                raise QualityGateError(
+                    f"SQL derivation for {land_code}/{layer} produced 0 rows (source empty)"
+                )
+            if prev_count > 0 and (staged_count / prev_count) < layer_cfg.min_retention_ratio:
+                raise QualityGateError(
+                    f"SQL derivation non-regression gate failed for {land_code}/{layer}: "
+                    f"staged={staged_count} vs previous={prev_count}"
+                )
+            _build_staging_indexes(cur, layer=layer, staging_name=staging_name, land_code=land_code)
+        conn.commit()
+
+        attached = _partition_is_attached(conn, layer_str, partition_name)
+        conn.commit()
+        if attached:
+            prev_ac = conn.autocommit
+            conn.autocommit = True
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        sql.SQL(
+                            "ALTER TABLE public.{} DETACH PARTITION public.{} CONCURRENTLY"
+                        ).format(sql.Identifier(layer_str), sql.Identifier(partition_name))
+                    )
+                detached_live = True
+            finally:
+                conn.autocommit = prev_ac
+
+        now = datetime.now(UTC)
+        duration_s = time.monotonic() - started
+        with conn.transaction(), conn.cursor() as cur:
+            if _table_exists(conn, "public", partition_name):
                 cur.execute(
-                    sql.SQL("ALTER TABLE public.{} DETACH PARTITION public.{} CONCURRENTLY").format(
-                        sql.Identifier(layer_str), sql.Identifier(partition_name)
+                    sql.SQL("ALTER TABLE public.{} RENAME TO {}").format(
+                        sql.Identifier(partition_name), sql.Identifier(old_name)
                     )
                 )
-        finally:
-            conn.autocommit = prev_ac
-
-    now = datetime.now(UTC)
-    duration_s = time.monotonic() - started
-    with conn.transaction(), conn.cursor() as cur:
-        if _table_exists(conn, "public", partition_name):
             cur.execute(
-                sql.SQL("ALTER TABLE public.{} RENAME TO {}").format(
-                    sql.Identifier(partition_name), sql.Identifier(old_name)
+                sql.SQL("ALTER TABLE staging.{} SET SCHEMA public").format(
+                    sql.Identifier(staging_name)
                 )
             )
-        cur.execute(
-            sql.SQL("ALTER TABLE staging.{} SET SCHEMA public").format(sql.Identifier(staging_name))
-        )
-        cur.execute(
-            sql.SQL("ALTER TABLE public.{} RENAME TO {}").format(
-                sql.Identifier(staging_name), sql.Identifier(partition_name)
+            cur.execute(
+                sql.SQL("ALTER TABLE public.{} RENAME TO {}").format(
+                    sql.Identifier(staging_name), sql.Identifier(partition_name)
+                )
             )
-        )
-        cur.execute(
-            sql.SQL("ALTER TABLE public.{} ATTACH PARTITION public.{} FOR VALUES IN ({})").format(
-                sql.Identifier(layer_str), sql.Identifier(partition_name), sql.Literal(land_code)
+            cur.execute(
+                sql.SQL(
+                    "ALTER TABLE public.{} ATTACH PARTITION public.{} FOR VALUES IN ({})"
+                ).format(
+                    sql.Identifier(layer_str),
+                    sql.Identifier(partition_name),
+                    sql.Literal(land_code),
+                )
             )
-        )
-        cur.execute(
-            """
-            INSERT INTO meta.state_layer_status (
-                land_code, layer_name, capability_class, source_mode,
-                last_success_at, last_attempt_at, last_status, last_error,
-                feature_count, license_id, license_url, attribution_text
-            ) VALUES (
-                %s, %s, %s::meta.capability_class, 'derived_sql', %s, %s, 'ok', NULL, %s, %s, %s, %s
+            cur.execute(
+                """
+                INSERT INTO meta.state_layer_status (
+                    land_code, layer_name, capability_class, source_mode,
+                    last_success_at, last_attempt_at, last_status, last_error,
+                    feature_count, license_id, license_url, attribution_text
+                ) VALUES (
+                    %s, %s, %s::meta.capability_class, 'derived_sql',
+                    %s, %s, 'ok', NULL, %s, %s, %s, %s
+                )
+                ON CONFLICT (land_code, layer_name) DO UPDATE SET
+                    capability_class = EXCLUDED.capability_class,
+                    source_mode = 'derived_sql',
+                    last_success_at = EXCLUDED.last_success_at,
+                    last_attempt_at = EXCLUDED.last_attempt_at,
+                    last_status = 'ok',
+                    last_error = NULL,
+                    feature_count = EXCLUDED.feature_count
+                """,
+                (
+                    land_code,
+                    layer_str,
+                    str(layer_cfg.capability),
+                    now,
+                    now,
+                    staged_count,
+                    state_cfg.license_id,
+                    license_url,
+                    state_cfg.rendered_attribution(),
+                ),
             )
-            ON CONFLICT (land_code, layer_name) DO UPDATE SET
-                capability_class = EXCLUDED.capability_class,
-                source_mode = 'derived_sql',
-                last_success_at = EXCLUDED.last_success_at,
-                last_attempt_at = EXCLUDED.last_attempt_at,
-                last_status = 'ok',
-                last_error = NULL,
-                feature_count = EXCLUDED.feature_count
-            """,
-            (
-                land_code,
-                layer_str,
-                str(layer_cfg.capability),
-                now,
-                now,
-                staged_count,
-                state_cfg.license_id,
-                registry.license_url_for(state_cfg.license_id),
-                state_cfg.rendered_attribution(),
-            ),
-        )
-    with conn.cursor() as cur:
-        cur.execute(sql.SQL("DROP TABLE IF EXISTS public.{}").format(sql.Identifier(old_name)))
-    conn.commit()
+            cur.execute(
+                """
+                UPDATE meta.ingestion_runs
+                SET finished_at = %s,
+                    status = 'ok',
+                    rows_staged = %s,
+                    rows_invalid_fixed = 0,
+                    duration_s = %s
+                WHERE run_id = %s
+                """,
+                (now, staged_count, duration_s, run_id),
+            )
+        detached_live = False
 
-    return PartitionSwapResult(
-        run_id=run_id,
-        land_code=land_code,
-        layer=layer,
-        status="ok",
-        rows_staged=staged_count,
-        rows_invalid_fixed=0,
-        duration_s=duration_s,
-    )
+        with conn.cursor() as cur:
+            cur.execute(sql.SQL("DROP TABLE IF EXISTS public.{}").format(sql.Identifier(old_name)))
+        conn.commit()
+
+        return PartitionSwapResult(
+            run_id=run_id,
+            land_code=land_code,
+            layer=layer,
+            status="ok",
+            rows_staged=staged_count,
+            rows_invalid_fixed=0,
+            duration_s=duration_s,
+        )
+
+    except Exception as exc:
+        conn.rollback()
+        duration_s = time.monotonic() - started
+        err_msg = f"{type(exc).__name__}: {exc}"
+        with conn.cursor() as cur:
+            cur.execute(
+                sql.SQL("DROP TABLE IF EXISTS staging.{}").format(sql.Identifier(staging_name))
+            )
+        conn.commit()
+        if detached_live:
+            ensure_live_partition_reattached(
+                conn,
+                layer_str=layer_str,
+                partition_name=partition_name,
+                land_code=land_code,
+            )
+        record_run_failure(
+            conn,
+            run_id=run_id,
+            land_code=land_code,
+            layer=layer,
+            state_cfg=state_cfg,
+            layer_cfg=layer_cfg,
+            license_url=license_url,
+            source_mode=SourceMode.DERIVED_SQL,
+            prev_count=prev_count,
+            rows_invalid_fixed=0,
+            duration_s=duration_s,
+            error_detail=err_msg,
+        )
+        raise
 
 
 def _last_successful_etag(
@@ -177,7 +255,7 @@ def ingest_state_layer(
     enforce_state_bounds: bool = True,
     force: bool = False,
 ) -> PartitionSwapResult:
-    """Run full fetch -> normalize -> quality gates -> atomic swap for one state x layer."""
+    """Run full fetch -> normalize -> quality gates -> atomic swap with full failure auditing."""
     state_cfg = registry.states[land_code]
     layer_cfg = state_cfg.layers[layer]
 
@@ -198,46 +276,86 @@ def ingest_state_layer(
     if layer_cfg.adapter == AdapterKind.SQL_DERIVED:
         return run_sql_derived_layer(conn, land_code=land_code, layer=layer, registry=registry)
 
+    started = time.monotonic()
+    run_id = uuid.uuid4()
+    license_url = registry.license_url_for(state_cfg.license_id)
+    prev_count = _previous_feature_count(conn, land_code, layer)
     previous_etag = None if force else _last_successful_etag(conn, land_code, layer)
-    cache_subdir = (
-        settings.download_cache_dir / f"{land_code}_{layer}"
-        if settings.download_cache_dir is not None
-        else None
-    )
-    adapter = create_adapter(
-        layer_cfg.adapter,
-        timeout_s=max(settings.http_timeout_s, 120.0),
-        user_agent=settings.user_agent,
-        transport=transport,
-        max_archives=max_archives,
-        max_features=max_features,
-        cache_dir=cache_subdir,
-    )
-    batch = adapter.fetch_all(
-        land_code=land_code,
-        layer=layer,
-        state_cfg=state_cfg,
-        layer_cfg=layer_cfg,
-        previous_etag=previous_etag,
-    )
-    if batch.skipped_unchanged:
-        return PartitionSwapResult(
-            run_id=uuid.uuid4(),
+    ref_boundary = load_reference_boundary(conn, land_code) if enforce_state_bounds else None
+
+    record_run_start(conn, run_id=run_id, land_code=land_code, layer=layer)
+
+    try:
+        cache_subdir = (
+            settings.download_cache_dir / f"{land_code}_{layer}"
+            if settings.download_cache_dir is not None
+            else None
+        )
+        adapter = create_adapter(
+            layer_cfg.adapter,
+            timeout_s=max(settings.http_timeout_s, 120.0),
+            user_agent=settings.user_agent,
+            transport=transport,
+            max_archives=max_archives,
+            max_features=max_features,
+            cache_dir=cache_subdir,
+        )
+        batch = adapter.fetch_all(
             land_code=land_code,
             layer=layer,
-            status="skipped",
-            rows_staged=0,
-            rows_invalid_fixed=0,
-            duration_s=0.0,
+            state_cfg=state_cfg,
+            layer_cfg=layer_cfg,
+            previous_etag=previous_etag,
         )
+        if batch.skipped_unchanged:
+            now = datetime.now(UTC)
+            duration_s = time.monotonic() - started
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE meta.ingestion_runs
+                    SET finished_at = %s, status = 'skipped', duration_s = %s, etag_or_hash = %s
+                    WHERE run_id = %s
+                    """,
+                    (now, duration_s, batch.etag_or_hash, run_id),
+                )
+            conn.commit()
+            return PartitionSwapResult(
+                run_id=run_id,
+                land_code=land_code,
+                layer=layer,
+                status="skipped",
+                rows_staged=0,
+                rows_invalid_fixed=0,
+                duration_s=duration_s,
+            )
 
-    normalized = normalize_batch(
-        batch.features,
-        layer=layer,
-        land_code=land_code,
-        state_cfg=state_cfg,
-        enforce_state_bounds=enforce_state_bounds,
-    )
+        normalized = normalize_batch(
+            batch.features,
+            layer=layer,
+            land_code=land_code,
+            state_cfg=state_cfg,
+            enforce_state_bounds=enforce_state_bounds,
+            reference_boundary=ref_boundary,
+        )
+    except Exception as exc:
+        conn.rollback()
+        record_run_failure(
+            conn,
+            run_id=run_id,
+            land_code=land_code,
+            layer=layer,
+            state_cfg=state_cfg,
+            layer_cfg=layer_cfg,
+            license_url=license_url,
+            source_mode=SourceMode.CENTRAL_POSTGIS,
+            prev_count=prev_count,
+            rows_invalid_fixed=0,
+            duration_s=time.monotonic() - started,
+            error_detail=f"{type(exc).__name__}: {exc}",
+        )
+        raise
+
     return ingest_rows_into_partition(
         conn,
         rows=normalized.rows,
@@ -245,11 +363,12 @@ def ingest_state_layer(
         layer=layer,
         state_cfg=state_cfg,
         layer_cfg=layer_cfg,
-        license_url=registry.license_url_for(state_cfg.license_id),
+        license_url=license_url,
         rows_invalid_fixed=normalized.rows_invalid_fixed,
         etag_or_hash=batch.etag_or_hash,
         source_mode=SourceMode.CENTRAL_POSTGIS,
         enforce_state_bounds=enforce_state_bounds,
+        run_id=run_id,
     )
 
 

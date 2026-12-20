@@ -25,7 +25,11 @@ from alkis_de_srv.normalize.flstkennz import (
     normalize_flstkennz,
     parse_flstkennz_parts,
 )
-from alkis_de_srv.normalize.pii import assert_no_pii_columns, enforce_canonical_allowlist
+from alkis_de_srv.normalize.pii import (
+    PIIViolationError,
+    assert_no_pii_payload,
+    enforce_canonical_allowlist,
+)
 
 
 def _lower_props(props: dict[str, Any]) -> dict[str, Any]:
@@ -43,6 +47,11 @@ def _pick(props: dict[str, Any], *keys: str) -> Any:
 def _as_str(val: Any) -> str | None:
     if val is None:
         return None
+    if isinstance(val, (dict, list, tuple, set)):
+        raise PIIViolationError(
+            "Refusing to stringify non-scalar upstream attribute value of type "
+            f"{type(val).__name__}"
+        )
     text = str(val).strip()
     return text if text else None
 
@@ -465,13 +474,20 @@ def normalize_feature(
     state_cfg: StateSourceConfig,
     mapper: SchemaMapperKind | None = None,
     enforce_state_bounds: bool = True,
+    reference_boundary: Any | None = None,
     auto_fix_axis: bool = False,
     ingested_at: datetime | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
     """Normalize one upstream RawFeature into a canonical, Zero-PII EPSG:25832 dict."""
-    assert_no_pii_columns(raw.properties.keys())
+    assert_no_pii_payload(raw.properties)
     props = _lower_props(raw.properties)
     active_mapper = mapper or state_cfg.effective_mapper(layer)
+
+    # Filter national BKG VG250 datasets to the requested state before bounds checks
+    if active_mapper == SchemaMapperKind.BKG_VG250:
+        vg_code_raw = _as_str(_pick(props, "sn_l", "ags", "ars"))
+        if vg_code_raw and vg_code_raw[:2].zfill(2) != land_code:
+            return None, False
 
     geom, was_repaired = normalize_geometry(
         raw.geometry,
@@ -481,7 +497,9 @@ def normalize_feature(
     if geom is None:
         return None, was_repaired
 
-    if enforce_state_bounds and not check_within_state_bounds(geom, state_cfg.bbox_25832):
+    if enforce_state_bounds and not check_within_state_bounds(
+        geom, state_cfg.bbox_25832, reference_boundary=reference_boundary
+    ):
         raise AxisOrderError(
             f"Normalized geometry for state {land_code} ({state_cfg.iso_code}) "
             f"fell outside expected EPSG:25832 bounds {state_cfg.bbox_25832}: {geom.bounds}"
@@ -543,6 +561,7 @@ def normalize_batch(
     state_cfg: StateSourceConfig,
     mapper: SchemaMapperKind | None = None,
     enforce_state_bounds: bool = True,
+    reference_boundary: Any | None = None,
     auto_fix_axis: bool = False,
 ) -> NormalizationResult:
     """Normalize an iterable of raw features and collect repair/skip telemetry."""
@@ -556,6 +575,7 @@ def normalize_batch(
             state_cfg=state_cfg,
             mapper=mapper,
             enforce_state_bounds=enforce_state_bounds,
+            reference_boundary=reference_boundary,
             auto_fix_axis=auto_fix_axis,
             ingested_at=now,
         )

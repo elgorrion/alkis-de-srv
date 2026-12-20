@@ -48,23 +48,49 @@ def download_vg250_zip(
     user_agent: str = "alkis-de-srv/0.1.0",
     transport: httpx.BaseTransport | None = None,
 ) -> Path:
-    """Download BKG VG250 ZIP into cache_dir unless already cached."""
+    """Download BKG VG250 ZIP into cache_dir using ETag/Last-Modified conditional revalidation."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     target = cache_dir / "vg250_01-01.utm32s.gpkg.ebenen.zip"
-    if target.exists() and target.stat().st_size > 1_000_000:
-        return target
+    meta_path = target.with_suffix(".meta.json")
+    req_headers: dict[str, str] = {}
+    if target.exists() and meta_path.exists():
+        import json
+
+        try:
+            cached = json.loads(meta_path.read_text(encoding="utf-8"))
+        except OSError, ValueError:
+            cached = {}
+        if cached.get("etag"):
+            req_headers["If-None-Match"] = cached["etag"]
+        if cached.get("last_modified"):
+            req_headers["If-Modified-Since"] = cached["last_modified"]
+
     with (
         build_http_client(
             timeout_s=timeout_s, user_agent=user_agent, transport=transport
         ) as client,
-        client.stream("GET", url) as resp,
+        client.stream("GET", url, headers=req_headers) as resp,
     ):
+        if resp.status_code == 304 and target.exists():
+            return target
         resp.raise_for_status()
         tmp = target.with_suffix(".tmp")
         with tmp.open("wb") as fh:
             for chunk in resp.iter_bytes(chunk_size=1024 * 256):
                 fh.write(chunk)
         tmp.replace(target)
+        import json
+
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "url": url,
+                    "etag": resp.headers.get("etag", ""),
+                    "last_modified": resp.headers.get("last-modified", ""),
+                }
+            ),
+            encoding="utf-8",
+        )
     return target
 
 

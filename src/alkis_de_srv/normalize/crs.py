@@ -151,10 +151,13 @@ def check_within_state_bounds(
     bbox_25832: tuple[float, float, float, float],
     *,
     tolerance_m: float = 2000.0,
+    reference_boundary: BaseGeometry | None = None,
 ) -> bool:
-    """Assert that a canonical EPSG:25832 geometry fits within state bbox + tolerance."""
+    """Assert that a canonical EPSG:25832 geometry fits within state boundary + tolerance."""
     if geom.is_empty:
         return False
+    if reference_boundary is not None and not reference_boundary.is_empty:
+        return bool(reference_boundary.buffer(tolerance_m).contains(geom))
     minx, miny, maxx, maxy = bbox_25832
     envelope = box(
         minx - tolerance_m,

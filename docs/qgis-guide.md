@@ -21,9 +21,9 @@ In the `central` profile, this adds a single group containing:
 - **ALKIS DE — Vector Tiles (Visual Overview, EPSG:3857):** Fast cartographic rendering across Germany (`flurstuecke`, deduplicated `flurstuecke_labels`, `gebaeude`, `nutzung`, `katasterbezirke`, `verwaltungseinheiten`, `coverage_status`) styled via `/v1/styles/alkis-cadastre.style.json`.
 - **ALKIS DE — Flurstücke Exact (`EPSG:25832` / `EPSG:25833`, ≤ 1:5000):** Exact unclipped ETRS89 parcel geometries for Identify, Snapping, Selection, and Attribute Table queries, scale-gated to ≤ 1:5,000.
 - **ALKIS DE — Coverage & Attribution Status:** Per-state coverage polygons distinguishing full open vectors, derived layers, and Bavaria's raster fallback.
-- **ALKIS BY — Parzellarkarte Raster Fallback (`EPSG:25832`, No Parcel Numbers):** Cached WMTS layer in native `EPSG:25832` (`utm32n`, no double raster resampling) clipped strictly to Bavaria's official BKG VG250 boundary.
+- **ALKIS BY — Parzellarkarte Raster Fallback (`EPSG:25832`, No Parcel Numbers):** Cached WMTS layer in native `EPSG:25832` (`utm32n`, no double raster resampling). On initial cold boot MapProxy clips to an approximate bootstrap polygon until you run `alkis-ingest ingest-vg250`, which installs the official BKG `VG250` Bavaria boundary into the shared `vg250_data` volume (restart `mapproxy` to load it).
 
-In the `lite` profile, `.qlr` includes Bavaria's WMTS fallback and `/v1/coverage` without broken `/tiles` or `/ogc` URLs.
+In the `lite` profile, `.qlr` binds the Bavaria WMTS fallback cleanly (with `/v1/coverage` and `/v1/attributions` recorded as group custom properties) without broken `/tiles` or `/ogc` URLs.
 
 ## Geodetic Accuracy & CRS Discipline
 
