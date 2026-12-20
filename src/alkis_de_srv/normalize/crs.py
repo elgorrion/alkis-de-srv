@@ -26,10 +26,20 @@ class AxisOrderError(ValueError):
     """Raised when geometry coordinates fall outside Germany / state bounds due to axis swap."""
 
 
+_CANONICAL_CRS_OBJ = CRS.from_user_input(CANONICAL_CRS)
+
+
+@lru_cache(maxsize=64)
+def _crs_flags(source_crs: str) -> tuple[bool, bool]:
+    """Return (is_geographic, is_canonical_25832) cached per CRS string/WKT."""
+    src = CRS.from_user_input(source_crs)
+    return (bool(src.is_geographic), bool(src == _CANONICAL_CRS_OBJ))
+
+
 @lru_cache(maxsize=32)
 def _get_transformer(source_crs: str, target_crs: str = CANONICAL_CRS) -> Transformer:
     src = CRS.from_user_input(source_crs)
-    dst = CRS.from_user_input(target_crs)
+    dst = _CANONICAL_CRS_OBJ if target_crs == CANONICAL_CRS else CRS.from_user_input(target_crs)
     return Transformer.from_crs(src, dst, always_xy=True)
 
 
@@ -68,8 +78,8 @@ def reproject_geometry(
     if geom.is_empty:
         return geom
 
-    src_crs = CRS.from_user_input(source_crs)
-    if src_crs.is_geographic:
+    is_geographic, is_canonical = _crs_flags(source_crs)
+    if is_geographic:
         if _is_swapped_geographic(geom):
             if auto_fix_axis:
                 geom = _swap_xy(geom)
@@ -87,7 +97,7 @@ def reproject_geometry(
                 f"bounds={geom.bounds}"
             )
 
-    if src_crs == CRS.from_user_input(CANONICAL_CRS):
+    if is_canonical:
         return geom
 
     transformer = _get_transformer(source_crs, CANONICAL_CRS)
