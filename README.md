@@ -49,12 +49,24 @@ http://localhost:8080/v1/qgis/alkis-de.qlr
 # Seed 16-state capability and attribution metadata:
 docker compose --profile ingest run --rm ingestor seed-meta
 
+# Load official BKG VG250 state boundaries & Bavaria MapProxy clip polygon:
+docker compose --profile ingest run --rm ingestor ingest-vg250 \
+  --cache-dir /data/vg250 --bavaria-clip-path /data/vg250/vg250_by.gpkg
+
 # Probe upstream state endpoints (read-only):
 docker compose --profile ingest run --rm ingestor probe --all
 
-# Ingest one or more states (isolated staging -> quality gates -> atomic partition swap):
+# Ingest one or more states (quarterly default; ETag/Last-Modified per-archive cache):
 docker compose --profile ingest run --rm ingestor run --state 05 --state 11
 ```
+
+### Measured Pilot Footprint & Latency
+
+Measured on the 6-container `central` profile against live `BKG VG250`, `NW`, `BE` (`EPSG:25833→25832`), `BW`, and `BY` endpoints:
+
+- **Container RAM (all 6 services):** ~`670 MiB` idle/pilot (`db` `167 MiB`, `pygeoapi` `248 MiB`, `mapproxy` `128 MiB`, `api` `99 MiB`, `martin` `15 MiB`, `caddy` `14 MiB`)
+- **PostGIS storage per feature (incl. PK + GiST/B-tree indexes):** `~0.75 KB` per parcel (`~48–55 GB` extrapolated for all ~65M German parcels), `~0.40 KB` per building footprint (`~24 GB` nationwide)
+- **Serving latency:** MVT `z15` (all 7 sublayers) `54–256 ms` cold / `0.9–1.5 ms` warm; Bavaria WMTS `z16` `~1.8–2.9 s` cold / `1.3 ms` warm (`alpha=0` outside Bavaria)
 
 ## Documentation
 

@@ -75,7 +75,7 @@ services:
     profiles: ["central", "lite"]
     volumes:
       - mapproxy_cache:/cache
-      - ./data/vg250:/data/vg250
+      - vg250_data:/data/vg250
       - ./config/mapproxy.yaml:/mapproxy/mapproxy.yaml:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/wmts/1.0.0/WMTSCapabilities.xml >/dev/null"]
@@ -100,6 +100,7 @@ services:
     volumes:
       - ./config:/app/config:ro
       - ./styles:/app/styles:ro
+      - vg250_data:/data/vg250:ro
     healthcheck:
       test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8000/v1/health\")'"]
       interval: 10s
@@ -143,6 +144,7 @@ services:
     volumes:
       - ./config:/app/config:ro
       - ./styles:/app/styles:ro
+      - vg250_data:/data/vg250:ro
     networks:
       default:
         aliases:
@@ -185,13 +187,17 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-alkis}:${POSTGRES_PASSWORD:-alkis_change_me}@db:5432/${POSTGRES_DB:-alkis}
       ENABLED_STATES: ${ENABLED_STATES:-all}
+      DOWNLOAD_CACHE_DIR: /data/cache
       ALKIS_BY_WFS_USER: ${ALKIS_BY_WFS_USER:-}
       ALKIS_BY_WFS_PASS: ${ALKIS_BY_WFS_PASS:-}
     volumes:
       - ./config:/app/config:ro
       - ./sql:/app/sql:ro
-      - ./data:/data
+      - vg250_data:/data/vg250
+      - ingest_cache:/data/cache
 
 volumes:
   pgdata:
   mapproxy_cache:
+  vg250_data:
+  ingest_cache:

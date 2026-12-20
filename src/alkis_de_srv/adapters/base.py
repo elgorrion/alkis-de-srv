@@ -53,12 +53,13 @@ def build_http_client(
     auth: tuple[str, str] | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> httpx.Client:
+    effective_transport = transport if transport is not None else httpx.HTTPTransport(retries=3)
     return httpx.Client(
         timeout=httpx.Timeout(timeout_s),
         headers={"User-Agent": user_agent},
         auth=auth,
         follow_redirects=True,
-        transport=transport,
+        transport=effective_transport,
     )
 
 

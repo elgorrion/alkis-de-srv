@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import httpx
 
 from alkis_de_srv.adapters.base import (
@@ -50,18 +52,40 @@ def create_adapter(
     user_agent: str = "alkis-de-srv/0.1.0",
     transport: httpx.BaseTransport | None = None,
     max_bbox_km2: float = 25.0,
+    max_archives: int | None = None,
+    max_features: int | None = None,
+    cache_dir: Path | None = None,
 ) -> SourceAdapter:
     """Instantiate the concrete adapter class for a configured AdapterKind."""
     if kind == AdapterKind.BULK_GPKG_INDEX:
-        return BulkGpkgIndexAdapter(timeout_s=timeout_s, user_agent=user_agent, transport=transport)
+        return BulkGpkgIndexAdapter(
+            max_archives=max_archives,
+            max_features=max_features,
+            cache_dir=cache_dir,
+            timeout_s=timeout_s,
+            user_agent=user_agent,
+            transport=transport,
+        )
     if kind == AdapterKind.BULK_SHP_ZIP:
-        return BulkShpZipAdapter(timeout_s=timeout_s, user_agent=user_agent, transport=transport)
+        return BulkShpZipAdapter(
+            max_archives=max_archives,
+            max_features=max_features,
+            cache_dir=cache_dir,
+            timeout_s=timeout_s,
+            user_agent=user_agent,
+            transport=transport,
+        )
     if kind == AdapterKind.ATOM_STORED_QUERY:
         return AtomStoredQueryAdapter(
             timeout_s=timeout_s, user_agent=user_agent, transport=transport
         )
     if kind == AdapterKind.PAGED_WFS:
-        return PagedWfsAdapter(timeout_s=timeout_s, user_agent=user_agent, transport=transport)
+        return PagedWfsAdapter(
+            max_features=max_features,
+            timeout_s=timeout_s,
+            user_agent=user_agent,
+            transport=transport,
+        )
     if kind == AdapterKind.QUADTREE_WFS:
         return QuadtreeWfsAdapter(timeout_s=timeout_s, user_agent=user_agent, transport=transport)
     if kind == AdapterKind.LOCAL_OGR:

@@ -46,7 +46,7 @@ class StateSourceConfig(BaseModel):
     name: str
     iso_code: str
     native_crs: str = "EPSG:25832"
-    schedule: str = "monthly"
+    schedule: str = "quarterly"
     license_id: str
     attribution: str
     schema_mapper: SchemaMapperKind
@@ -76,7 +76,7 @@ class StateSourceConfig(BaseModel):
 class BaseBoundaryConfig(BaseModel):
     name: str
     native_crs: str = "EPSG:25832"
-    schedule: str = "monthly"
+    schedule: str = "quarterly"
     adapter: AdapterKind
     schema_mapper: SchemaMapperKind
     url: str
@@ -89,7 +89,7 @@ class BaseBoundaryConfig(BaseModel):
 
 class SourcesRegistry(BaseModel):
     schema_version: int = 1
-    default_schedule: str = "monthly"
+    default_schedule: str = "quarterly"
     license_urls: dict[str, str] = Field(default_factory=dict)
     base_boundaries: dict[str, BaseBoundaryConfig] = Field(default_factory=dict)
     states: dict[str, StateSourceConfig]
@@ -127,7 +127,8 @@ class AppSettings(BaseSettings):
     database_url: str = "postgresql://alkis:alkis_change_me@db:5432/alkis"
     sources_path: Path = Path("config/sources.yaml")
     local_sources_path: Path = Path("config/sources.local.yaml")
-    vg250_gpkg_path: Path = Path("/data/vg250/vg250_by_lan.gpkg")
+    vg250_gpkg_path: Path = Path("/data/vg250/vg250_by.gpkg")
+    download_cache_dir: Path | None = None
     styles_dir: Path = Path("styles")
     live_proxy_max_bbox_km2: float = 25.0
     http_timeout_s: float = 30.0

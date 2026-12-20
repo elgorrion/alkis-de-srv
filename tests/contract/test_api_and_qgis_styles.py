@@ -26,15 +26,30 @@ def test_central_qgis_qlr_style_and_qml_xml_are_valid() -> None:
     registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
     client = TestClient(create_app(settings=settings, registry=registry))
 
-    # 1. QLR in central profile must expose MVT, OAPIF, and Bavaria raster with exact base URL
+    # 1. QLR in central profile must expose MVT, OAPIF (ETRS89), and Bavaria raster in EPSG:25832
     qlr_resp = client.get("/v1/qgis/alkis-de.qlr")
     assert qlr_resp.status_code == 200
+    assert qlr_resp.headers["x-alkis-geodetic-datum"] == "ETRS89"
     root = ET.fromstring(qlr_resp.content)
     assert root.tag == "qlr"
     qlr_text = qlr_resp.text
     assert "https://alkis.example.org/cadastre/tiles/mvt_alkis/" in qlr_text
     assert "https://alkis.example.org/cadastre/ogc" in qlr_text
+    assert "srsname='EPSG:25832'" in qlr_text
+    assert "tileMatrixSet=utm32n" in qlr_text
     assert "https://alkis.example.org/cadastre/raster/wmts/1.0.0/WMTSCapabilities.xml" in qlr_text
+
+    # 1b. Eastern Germany QLR (?crs=EPSG:25833) binds OAPIF directly to EPSG:25833
+    qlr_33 = client.get("/v1/qgis/alkis-de.qlr?crs=EPSG:25833")
+    assert qlr_33.status_code == 200
+    assert ET.fromstring(qlr_33.content).tag == "qlr"
+    assert "srsname='EPSG:25833'" in qlr_33.text
+
+    # 1c. Reject WGS84 / Web Mercator on geodetic QLR endpoint to prevent datum-drift misuse
+    for bad_crs in ("EPSG:4326", "EPSG:3857", "CRS84"):
+        bad_resp = client.get(f"/v1/qgis/alkis-de.qlr?crs={bad_crs}")
+        assert bad_resp.status_code == 400
+        assert "ETRS89" in bad_resp.json()["detail"]
 
     # 2. MapLibre GL style JSON must substitute base URL and define all 7 layers
     style_resp = client.get("/v1/styles/alkis-cadastre.style.json")

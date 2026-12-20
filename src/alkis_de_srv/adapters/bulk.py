@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import tempfile
 import xml.etree.ElementTree as ET
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
+import httpx
 import pyogrio
 from shapely import from_wkb
 
@@ -53,11 +55,18 @@ def read_ogr_path(
     target_layer: LayerName,
     default_crs: str = "EPSG:25832",
     layer_names: list[str] | None = None,
+    max_features: int | None = None,
 ) -> Iterator[RawFeature]:
     """Stream features from a local GPKG/SHP/GML/GeoJSON file via pyogrio."""
     chosen = layer_names or _select_ogr_layers(path, target_layer)
+    emitted = 0
     for ogr_layer in chosen:
-        meta, fids, geometry_wkb, field_data = pyogrio.raw.read(str(path), layer=ogr_layer)
+        remaining = (max_features - emitted) if max_features is not None else None
+        if remaining is not None and remaining <= 0:
+            return
+        meta, fids, geometry_wkb, field_data = pyogrio.raw.read(
+            str(path), layer=ogr_layer, max_features=remaining
+        )
         crs_str = meta.get("crs") or default_crs
         fields: list[str] = list(meta.get("fields", []))
         count = len(geometry_wkb)
@@ -72,7 +81,10 @@ def read_ogr_path(
                 if hasattr(val, "item"):
                     val = val.item()
                 props[col_name] = val
-            fid = str(fids[idx]) if fids is not None and len(fids) > idx else None
+            if fids is not None and len(fids) > idx:
+                fid = f"{path.stem}:{ogr_layer}:{fids[idx]}"
+            else:
+                fid = f"{path.stem}:{ogr_layer}:{idx}"
             yield RawFeature(
                 properties=props,
                 geometry=geom,
@@ -80,6 +92,9 @@ def read_ogr_path(
                 feature_type=ogr_layer,
                 source_oid_hint=fid,
             )
+            emitted += 1
+            if max_features is not None and emitted >= max_features:
+                return
 
 
 def read_zip_archive(
@@ -87,6 +102,7 @@ def read_zip_archive(
     *,
     target_layer: LayerName,
     default_crs: str = "EPSG:25832",
+    max_features: int | None = None,
 ) -> Iterator[RawFeature]:
     """Extract supported vector datasets (.gpkg, .shp, .gml) from a ZIP archive and stream them."""
     with tempfile.TemporaryDirectory(prefix="alkis_zip_") as tmpdir:
@@ -98,8 +114,21 @@ def read_zip_archive(
             for p in tmp.rglob("*")
             if p.is_file() and p.suffix.lower() in (".gpkg", ".shp", ".gml", ".geojson")
         )
+        emitted = 0
         for candidate in candidates:
-            yield from read_ogr_path(candidate, target_layer=target_layer, default_crs=default_crs)
+            remaining = (max_features - emitted) if max_features is not None else None
+            if remaining is not None and remaining <= 0:
+                return
+            for feat in read_ogr_path(
+                candidate,
+                target_layer=target_layer,
+                default_crs=default_crs,
+                max_features=remaining,
+            ):
+                yield feat
+                emitted += 1
+                if max_features is not None and emitted >= max_features:
+                    return
 
 
 def discover_bulk_urls(
@@ -127,13 +156,21 @@ def discover_bulk_urls(
                     href = asset.get("href")
                     if isinstance(href, str) and href.lower().endswith((".zip", ".gpkg")):
                         urls.append(urljoin(index_url, href))
-        # NRW index.json: datasets -> files -> name
+        # NRW index.json: datasets -> files -> name (sort smallest-first when size is present)
         elif isinstance(data, dict) and "datasets" in data:
+            sized_urls: list[tuple[int, str]] = []
             for ds in data.get("datasets", []):
                 for fobj in ds.get("files", []):
                     name = fobj.get("name")
                     if isinstance(name, str) and name.lower().endswith((".zip", ".gpkg")):
-                        urls.append(urljoin(index_url, name))
+                        raw_size = fobj.get("size", 0)
+                        try:
+                            sz = int(raw_size)
+                        except TypeError, ValueError:
+                            sz = 0
+                        sized_urls.append((sz, urljoin(index_url, name)))
+            sized_urls.sort(key=lambda item: item[0])
+            urls.extend(u for _, u in sized_urls)
         return list(dict.fromkeys(urls))
 
     # KML (Bavaria Hausumringe 091..097)
@@ -146,7 +183,84 @@ def discover_bulk_urls(
 
 
 class BulkGpkgIndexAdapter(SourceAdapter):
-    """Streams GPKG or GPKG-in-ZIP archives from JSON index, STAC API, or direct URL."""
+    """Streams GPKG or GPKG-in-ZIP archives with index + per-archive ETag/Last-Modified caching."""
+
+    def __init__(
+        self,
+        *,
+        max_archives: int | None = None,
+        max_features: int | None = None,
+        cache_dir: Path | None = None,
+        timeout_s: float = 120.0,
+        user_agent: str = "alkis-de-srv/0.1.0",
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        super().__init__(timeout_s=timeout_s, user_agent=user_agent, transport=transport)
+        self.max_archives = max_archives
+        self.max_features = max_features
+        self.cache_dir = cache_dir
+
+    def _fetch_archive_with_cache(
+        self,
+        client: httpx.Client,
+        archive_url: str,
+    ) -> tuple[Path | None, bytes | None, str, bool]:
+        """Download archive_url using per-archive ETag/Last-Modified cache when cache_dir is set.
+
+        Returns (cached_path_or_none, raw_bytes_or_none, version_token, was_changed).
+        """
+        if self.cache_dir is None:
+            resp = client.get(archive_url)
+            resp.raise_for_status()
+            token = (
+                resp.headers.get("etag")
+                or resp.headers.get("last-modified")
+                or hashlib.sha256(resp.content[:4096]).hexdigest()
+            )
+            return None, resp.content, token, True
+
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        url_hash = hashlib.sha256(archive_url.encode("utf-8")).hexdigest()[:16]
+        suffix = Path(archive_url.split("?", 1)[0]).suffix.lower() or ".zip"
+        data_path = self.cache_dir / f"{url_hash}{suffix}"
+        meta_path = self.cache_dir / f"{url_hash}.meta.json"
+
+        req_headers: dict[str, str] = {}
+        cached_meta: dict[str, str] = {}
+        if data_path.exists() and meta_path.exists():
+            try:
+                cached_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except OSError, ValueError:
+                cached_meta = {}
+            if cached_meta.get("etag"):
+                req_headers["If-None-Match"] = cached_meta["etag"]
+            if cached_meta.get("last_modified"):
+                req_headers["If-Modified-Since"] = cached_meta["last_modified"]
+
+        resp = client.get(archive_url, headers=req_headers)
+        if resp.status_code == 304 and data_path.exists():
+            token = (
+                cached_meta.get("etag")
+                or cached_meta.get("last_modified")
+                or cached_meta.get("sha256", "cached")
+            )
+            return data_path, None, token, False
+
+        resp.raise_for_status()
+        tmp_path = data_path.with_suffix(f"{suffix}.tmp")
+        tmp_path.write_bytes(resp.content)
+        tmp_path.replace(data_path)
+
+        content_hash = hashlib.sha256(resp.content[:4096]).hexdigest()
+        new_meta = {
+            "url": archive_url,
+            "etag": resp.headers.get("etag", ""),
+            "last_modified": resp.headers.get("last-modified", ""),
+            "sha256": content_hash,
+        }
+        meta_path.write_text(json.dumps(new_meta), encoding="utf-8")
+        token = new_meta["etag"] or new_meta["last_modified"] or content_hash
+        return data_path, None, token, True
 
     def fetch_all(
         self,
@@ -173,13 +287,20 @@ class BulkGpkgIndexAdapter(SourceAdapter):
                 if resp.status_code == 304:
                     return FetchBatch(skipped_unchanged=True, etag_or_hash=previous_etag)
                 resp.raise_for_status()
-                etag = resp.headers.get("etag") or hashlib.sha256(resp.content[:4096]).hexdigest()
-                features = list(
+                etag = (
+                    resp.headers.get("etag")
+                    or resp.headers.get("last-modified")
+                    or hashlib.sha256(resp.content[:4096]).hexdigest()
+                )
+                if previous_etag and etag == previous_etag:
+                    return FetchBatch(skipped_unchanged=True, etag_or_hash=etag)
+                features = self._collect_bounded(
                     self._read_downloaded_bytes(
                         resp.content,
                         suffix=Path(layer_cfg.url.split("?", 1)[0]).suffix.lower() or ".gpkg",
                         layer=layer,
                         default_crs=state_cfg.native_crs,
+                        max_features=self.max_features,
                     )
                 )
                 return FetchBatch(features=features, etag_or_hash=etag)
@@ -188,24 +309,75 @@ class BulkGpkgIndexAdapter(SourceAdapter):
             if idx_resp.status_code == 304:
                 return FetchBatch(skipped_unchanged=True, etag_or_hash=previous_etag)
             idx_resp.raise_for_status()
-            etag = idx_resp.headers.get("etag") or hashlib.sha256(idx_resp.content).hexdigest()
-            if previous_etag and etag == previous_etag:
-                return FetchBatch(skipped_unchanged=True, etag_or_hash=etag)
 
             urls = discover_bulk_urls(
                 layer_cfg.url, idx_resp.content, idx_resp.headers.get("content-type", "")
             )
-            features = []
+            if self.max_archives is not None:
+                urls = urls[: self.max_archives]
+
+            archive_entries: list[tuple[Path | None, bytes | None, str]] = []
+            archive_tokens: list[str] = []
+            any_changed = False
             for archive_url in urls:
-                dl = client.get(archive_url)
-                dl.raise_for_status()
                 suffix = Path(archive_url.split("?", 1)[0]).suffix.lower() or ".zip"
-                features.extend(
-                    self._read_downloaded_bytes(
-                        dl.content, suffix=suffix, layer=layer, default_crs=state_cfg.native_crs
-                    )
+                c_path, c_bytes, token, changed = self._fetch_archive_with_cache(
+                    client, archive_url
                 )
-            return FetchBatch(features=features, etag_or_hash=etag)
+                archive_entries.append((c_path, c_bytes, suffix))
+                archive_tokens.append(f"{archive_url}={token}")
+                if changed:
+                    any_changed = True
+
+            combined_etag = hashlib.sha256("\n".join(archive_tokens).encode("utf-8")).hexdigest()
+            if previous_etag and (combined_etag == previous_etag or not any_changed):
+                return FetchBatch(skipped_unchanged=True, etag_or_hash=combined_etag)
+
+            features: list[RawFeature] = []
+            for c_path, c_bytes, suffix in archive_entries:
+                remaining = (
+                    self.max_features - len(features) if self.max_features is not None else None
+                )
+                if c_path is not None:
+                    stream = (
+                        read_zip_archive(
+                            c_path,
+                            target_layer=layer,
+                            default_crs=state_cfg.native_crs,
+                            max_features=remaining,
+                        )
+                        if suffix == ".zip"
+                        else read_ogr_path(
+                            c_path,
+                            target_layer=layer,
+                            default_crs=state_cfg.native_crs,
+                            max_features=remaining,
+                        )
+                    )
+                else:
+                    assert c_bytes is not None
+                    stream = self._read_downloaded_bytes(
+                        c_bytes,
+                        suffix=suffix,
+                        layer=layer,
+                        default_crs=state_cfg.native_crs,
+                        max_features=remaining,
+                    )
+                for feat in stream:
+                    features.append(feat)
+                    if self.max_features is not None and len(features) >= self.max_features:
+                        return FetchBatch(features=features, etag_or_hash=combined_etag)
+            return FetchBatch(features=features, etag_or_hash=combined_etag)
+
+    def _collect_bounded(self, stream: Iterator[RawFeature]) -> list[RawFeature]:
+        if self.max_features is None:
+            return list(stream)
+        out: list[RawFeature] = []
+        for feat in stream:
+            out.append(feat)
+            if len(out) >= self.max_features:
+                break
+        return out
 
     @staticmethod
     def _read_downloaded_bytes(
@@ -214,14 +386,25 @@ class BulkGpkgIndexAdapter(SourceAdapter):
         suffix: str,
         layer: LayerName,
         default_crs: str,
+        max_features: int | None = None,
     ) -> Iterator[RawFeature]:
         with tempfile.TemporaryDirectory(prefix="alkis_dl_") as tmpdir:
             file_path = Path(tmpdir) / f"dataset{suffix}"
             file_path.write_bytes(payload)
             if suffix == ".zip":
-                yield from read_zip_archive(file_path, target_layer=layer, default_crs=default_crs)
+                yield from read_zip_archive(
+                    file_path,
+                    target_layer=layer,
+                    default_crs=default_crs,
+                    max_features=max_features,
+                )
             else:
-                yield from read_ogr_path(file_path, target_layer=layer, default_crs=default_crs)
+                yield from read_ogr_path(
+                    file_path,
+                    target_layer=layer,
+                    default_crs=default_crs,
+                    max_features=max_features,
+                )
 
     def iter_features(
         self,

@@ -145,6 +145,25 @@ def run_sql_derived_layer(
     )
 
 
+def _last_successful_etag(
+    conn: psycopg.Connection[Any], land_code: str, layer: LayerName
+) -> str | None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT etag_or_hash
+            FROM meta.ingestion_runs
+            WHERE land_code = %s AND layer_name = %s AND status = 'ok' AND etag_or_hash IS NOT NULL
+            ORDER BY finished_at DESC NULLS LAST, started_at DESC
+            LIMIT 1
+            """,
+            (land_code, str(layer)),
+        )
+        row = cur.fetchone()
+    conn.commit()
+    return str(row[0]) if row and row[0] else None
+
+
 def ingest_state_layer(
     conn: psycopg.Connection[Any],
     *,
@@ -153,6 +172,10 @@ def ingest_state_layer(
     registry: SourcesRegistry,
     settings: AppSettings,
     transport: httpx.BaseTransport | None = None,
+    max_archives: int | None = None,
+    max_features: int | None = None,
+    enforce_state_bounds: bool = True,
+    force: bool = False,
 ) -> PartitionSwapResult:
     """Run full fetch -> normalize -> quality gates -> atomic swap for one state x layer."""
     state_cfg = registry.states[land_code]
@@ -175,17 +198,27 @@ def ingest_state_layer(
     if layer_cfg.adapter == AdapterKind.SQL_DERIVED:
         return run_sql_derived_layer(conn, land_code=land_code, layer=layer, registry=registry)
 
+    previous_etag = None if force else _last_successful_etag(conn, land_code, layer)
+    cache_subdir = (
+        settings.download_cache_dir / f"{land_code}_{layer}"
+        if settings.download_cache_dir is not None
+        else None
+    )
     adapter = create_adapter(
         layer_cfg.adapter,
-        timeout_s=settings.http_timeout_s,
+        timeout_s=max(settings.http_timeout_s, 120.0),
         user_agent=settings.user_agent,
         transport=transport,
+        max_archives=max_archives,
+        max_features=max_features,
+        cache_dir=cache_subdir,
     )
     batch = adapter.fetch_all(
         land_code=land_code,
         layer=layer,
         state_cfg=state_cfg,
         layer_cfg=layer_cfg,
+        previous_etag=previous_etag,
     )
     if batch.skipped_unchanged:
         return PartitionSwapResult(
@@ -203,6 +236,7 @@ def ingest_state_layer(
         layer=layer,
         land_code=land_code,
         state_cfg=state_cfg,
+        enforce_state_bounds=enforce_state_bounds,
     )
     return ingest_rows_into_partition(
         conn,
@@ -215,6 +249,7 @@ def ingest_state_layer(
         rows_invalid_fixed=normalized.rows_invalid_fixed,
         etag_or_hash=batch.etag_or_hash,
         source_mode=SourceMode.CENTRAL_POSTGIS,
+        enforce_state_bounds=enforce_state_bounds,
     )
 
 

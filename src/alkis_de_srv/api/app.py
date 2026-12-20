@@ -528,17 +528,36 @@ def create_app(
         )
 
     @app.get("/v1/qgis/alkis-de.qlr")
-    def get_qgis_qlr() -> Response:
+    def get_qgis_qlr(
+        crs: str = Query(
+            "EPSG:25832",
+            description="Geodetic ETRS89 UTM CRS for exact OAPIF layers: EPSG:25832 or EPSG:25833",
+        ),
+    ) -> Response:
+        normalized_crs = crs.strip().upper()
+        if normalized_crs not in ("EPSG:25832", "EPSG:25833"):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Unsupported geodetic CRS {crs!r}. Use EPSG:25832 (west/center/south) "
+                    "or EPSG:25833 (BE, BB, MV, SN) to avoid ETRS89/WGS84 datum drift and "
+                    "Web Mercator distortion."
+                ),
+            )
         template = jinja_env.get_template("alkis-de.qlr.j2")
         rendered = template.render(
             base_url=cfg.normalized_base_url,
             profile=cfg.alkis_profile.value,
+            vector_crs=normalized_crs,
             generated_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         )
         return Response(
             content=rendered,
             media_type="application/xml; charset=utf-8",
-            headers={"Content-Disposition": 'inline; filename="alkis-de.qlr"'},
+            headers={
+                "Content-Disposition": 'inline; filename="alkis-de.qlr"',
+                "X-ALKIS-Geodetic-Datum": "ETRS89",
+            },
         )
 
     @app.get("/v1/styles/alkis-cadastre.style.json")

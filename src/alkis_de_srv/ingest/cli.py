@@ -16,6 +16,7 @@ from alkis_de_srv.ingest.swap import (
     purge_partition,
     seed_metadata_from_registry,
 )
+from alkis_de_srv.ingest.vg250 import ingest_vg250
 from alkis_de_srv.models import ALL_LAYERS, LayerName
 
 app = typer.Typer(
@@ -54,6 +55,31 @@ def cmd_seed_meta() -> None:
     typer.echo(f"Seeded {count} state x layer metadata rows.")
 
 
+@app.command("ingest-vg250")
+def cmd_ingest_vg250(
+    cache_dir: Path = typer.Option(Path("data/vg250"), help="Cache directory for BKG VG250 ZIP"),
+    bavaria_clip_path: Path = typer.Option(
+        Path("data/vg250/vg250_by.gpkg"), help="Output GeoPackage for MapProxy Bavaria clip"
+    ),
+) -> None:
+    """Download BKG VG250, populate meta.state_boundaries (16 states), and export Bavaria clip."""
+    settings = AppSettings()
+    registry = load_sources_registry(settings.sources_path, settings.local_sources_path)
+    with psycopg.connect(settings.database_url) as conn:
+        report = ingest_vg250(
+            conn,
+            registry=registry,
+            cache_dir=cache_dir,
+            bavaria_clip_path=bavaria_clip_path,
+            user_agent=settings.user_agent,
+        )
+    typer.echo(
+        f"Loaded {report.states_loaded} BKG VG250 state boundaries "
+        f"(archive={report.archive_size_mb} MB, clip={report.bavaria_clip_path}, "
+        f"duration={report.duration_s}s)"
+    )
+
+
 @app.command("run")
 def cmd_run(
     state: list[str] = typer.Option(
@@ -66,7 +92,16 @@ def cmd_run(
         [], "--layer", "-l", help="Canonical layer name(s). Defaults to all 5 layers."
     ),
     schedule_filter: str | None = typer.Option(
-        None, "--schedule", help="Optional filter: 'monthly' or 'weekly'."
+        None, "--schedule", help="Optional filter: 'quarterly' or 'monthly'."
+    ),
+    max_archives: int | None = typer.Option(
+        None, "--max-archives", help="Optional cap on bulk archives downloaded per layer."
+    ),
+    max_features: int | None = typer.Option(
+        None, "--max-features", help="Optional cap on features fetched per layer."
+    ),
+    force: bool = typer.Option(
+        False, "--force", help="Ignore previous ETag/Last-Modified and re-ingest."
     ),
 ) -> None:
     """Run isolated staging -> quality-gate -> atomic partition swap ingestion."""
@@ -93,6 +128,9 @@ def cmd_run(
                         layer=lyr,
                         registry=registry,
                         settings=settings,
+                        max_archives=max_archives,
+                        max_features=max_features,
+                        force=force,
                     )
                     typer.echo(
                         f"[{code}/{lyr}] status={res.status} rows={res.rows_staged} "

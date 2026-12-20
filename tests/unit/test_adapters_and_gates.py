@@ -13,6 +13,7 @@ from shapely.geometry import MultiPolygon, box
 from alkis_de_srv.adapters import (
     AtomStoredQueryAdapter,
     BBoxTooLargeError,
+    BulkGpkgIndexAdapter,
     LiveWfsProxyAdapter,
     PagedWfsAdapter,
     QuadtreeWfsAdapter,
@@ -280,3 +281,96 @@ def test_quality_gates_enforce_retention_uniqueness_and_bounds() -> None:
             land_code="05",
             state_cfg=nw_cfg,
         )
+
+
+def test_bulk_adapter_per_archive_etag_cache_skips_unchanged_and_downloads_only_changed(
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+    import pyogrio
+    from shapely import to_wkb
+
+    def _make_gpkg_bytes(oid: str) -> bytes:
+        p = tmp_path / f"{oid}.gpkg"
+        pyogrio.raw.write(
+            str(p),
+            layer="flurstueck",
+            driver="GPKG",
+            geometry=np.array([to_wkb(box(360000, 5650000, 360020, 5650020))], dtype=object),
+            field_data=[
+                np.array(["051234001000010000__"], dtype=object),
+                np.array(["1"], dtype=object),
+                np.array([oid], dtype=object),
+            ],
+            fields=["flstkennz", "flstnrzae", "oid"],
+            geometry_type="Polygon",
+            crs="EPSG:25832",
+        )
+        return p.read_bytes()
+
+    gpkg_a = _make_gpkg_bytes("OID_A")
+    gpkg_b_v1 = _make_gpkg_bytes("OID_B1")
+    gpkg_b_v2 = _make_gpkg_bytes("OID_B2")
+
+    etags = {"a.gpkg": '"etag-a-1"', "b.gpkg": '"etag-b-1"'}
+    payloads = {"a.gpkg": gpkg_a, "b.gpkg": gpkg_b_v1}
+    downloads: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("index.json"):
+            idx = {
+                "datasets": [
+                    {"files": [{"name": "a.gpkg", "size": 1}, {"name": "b.gpkg", "size": 2}]}
+                ]
+            }
+            return httpx.Response(200, json=idx)
+        fname = url.rsplit("/", 1)[-1]
+        if request.headers.get("if-none-match") == etags[fname]:
+            return httpx.Response(304)
+        downloads.append(fname)
+        return httpx.Response(200, content=payloads[fname], headers={"etag": etags[fname]})
+
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+    nw_cfg = registry.states["05"]
+    lcfg = nw_cfg.layers[LayerName.FLURSTUECKE].model_copy(
+        update={"url": "https://example.org/nrw/index.json"}
+    )
+    adapter = BulkGpkgIndexAdapter(
+        cache_dir=tmp_path / "cache", transport=httpx.MockTransport(handler)
+    )
+
+    # Run 1: cold download fetches both archives
+    b1 = adapter.fetch_all(
+        land_code="05", layer=LayerName.FLURSTUECKE, state_cfg=nw_cfg, layer_cfg=lcfg
+    )
+    assert not b1.skipped_unchanged
+    assert downloads == ["a.gpkg", "b.gpkg"]
+    assert sorted(f.properties["oid"] for f in b1.features) == ["OID_A", "OID_B1"]
+
+    # Run 2: neither changed -> 0 downloads, skipped_unchanged=True
+    downloads.clear()
+    b2 = adapter.fetch_all(
+        land_code="05",
+        layer=LayerName.FLURSTUECKE,
+        state_cfg=nw_cfg,
+        layer_cfg=lcfg,
+        previous_etag=b1.etag_or_hash,
+    )
+    assert b2.skipped_unchanged is True
+    assert downloads == []
+
+    # Run 3: only b.gpkg changed -> downloads ONLY b.gpkg, reads a.gpkg from local cache
+    etags["b.gpkg"] = '"etag-b-2"'
+    payloads["b.gpkg"] = gpkg_b_v2
+    downloads.clear()
+    b3 = adapter.fetch_all(
+        land_code="05",
+        layer=LayerName.FLURSTUECKE,
+        state_cfg=nw_cfg,
+        layer_cfg=lcfg,
+        previous_etag=b1.etag_or_hash,
+    )
+    assert not b3.skipped_unchanged
+    assert downloads == ["b.gpkg"]
+    assert sorted(f.properties["oid"] for f in b3.features) == ["OID_A", "OID_B2"]

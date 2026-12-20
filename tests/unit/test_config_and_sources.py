@@ -43,6 +43,8 @@ def test_bavaria_default_honesty_and_byo_local_override(tmp_path: Path) -> None:
     by = registry.states["09"]
     assert by.layers[LayerName.FLURSTUECKE].capability == CapabilityClass.OPEN_RASTER_NO_NUMBERS
     assert by.layers[LayerName.FLURSTUECKE].adapter == AdapterKind.RASTER_PROXY
+    assert registry.default_schedule == "quarterly"
+    assert all(registry.states[c].schedule == "quarterly" for c in ALL_STATE_CODES)
     for vec_layer in (
         LayerName.GEBAEUDE,
         LayerName.NUTZUNG,

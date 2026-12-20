@@ -67,7 +67,7 @@ def _parse_gml_geometry(elem: ET.Element) -> Polygon | MultiPolygon | None:
 
     for sub in elem.iter():
         sname = _strip_ns(sub.tag).lower()
-        if sname == "polygon":
+        if sname in ("polygon", "polygonpatch"):
             poly = _parse_polygon_el(sub)
             if poly is not None:
                 polygons.append(poly)
@@ -204,8 +204,10 @@ class PagedWfsAdapter(SourceAdapter):
     def __init__(
         self,
         *,
-        page_size: int = 10_000,
+        page_size: int = 5_000,
         max_pages: int = 500,
+        max_features: int | None = None,
+        prefer_json: bool = True,
         timeout_s: float = 60.0,
         user_agent: str = "alkis-de-srv/0.1.0",
         transport: httpx.BaseTransport | None = None,
@@ -213,6 +215,8 @@ class PagedWfsAdapter(SourceAdapter):
         super().__init__(timeout_s=timeout_s, user_agent=user_agent, transport=transport)
         self.page_size = page_size
         self.max_pages = max_pages
+        self.max_features = max_features
+        self.prefer_json = prefer_json
 
     def iter_features(
         self,
@@ -231,6 +235,7 @@ class PagedWfsAdapter(SourceAdapter):
 
         effective_count = min(self.page_size, layer_cfg.count_default or self.page_size)
         auth = resolve_basic_auth(layer_cfg.env_basic_auth) if layer_cfg.env_basic_auth else None
+        yielded_total = 0
 
         with build_http_client(
             timeout_s=self.timeout_s,
@@ -240,17 +245,36 @@ class PagedWfsAdapter(SourceAdapter):
         ) as client:
             for ftype in feature_types:
                 start_index = 0
+                use_json = self.prefer_json
                 for _ in range(self.max_pages):
+                    remaining = (
+                        self.max_features - yielded_total
+                        if self.max_features is not None
+                        else effective_count
+                    )
+                    if remaining <= 0:
+                        return
+                    req_count = min(effective_count, remaining)
                     params: dict[str, str | int] = {
                         "SERVICE": "WFS",
                         "VERSION": "2.0.0",
                         "REQUEST": "GetFeature",
                         "TYPENAMES": ftype,
-                        "COUNT": effective_count,
+                        "COUNT": req_count,
                         "STARTINDEX": start_index,
                         "SRSNAME": state_cfg.native_crs,
                     }
+                    if use_json:
+                        params["OUTPUTFORMAT"] = "application/json"
                     resp = client.get(layer_cfg.url, params=params)
+                    if use_json and (
+                        resp.status_code >= 400
+                        or "json" not in resp.headers.get("content-type", "").lower()
+                    ):
+                        # Server does not support GeoJSON (e.g. BW GML 3.2) -> fallback to GML
+                        use_json = False
+                        params.pop("OUTPUTFORMAT", None)
+                        resp = client.get(layer_cfg.url, params=params)
                     resp.raise_for_status()
                     page = parse_wfs_response(
                         resp.content,
@@ -258,10 +282,14 @@ class PagedWfsAdapter(SourceAdapter):
                         feature_type=ftype,
                         content_type=resp.headers.get("content-type", ""),
                     )
-                    yield from page.features
+                    for feat in page.features:
+                        yield feat
+                        yielded_total += 1
+                        if self.max_features is not None and yielded_total >= self.max_features:
+                            return
                     returned = page.number_returned
                     start_index += returned
-                    if returned == 0 or returned < effective_count:
+                    if returned == 0 or returned < req_count:
                         break
                     if page.number_matched is not None and start_index >= page.number_matched:
                         break

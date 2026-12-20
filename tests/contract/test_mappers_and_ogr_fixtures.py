@@ -248,3 +248,89 @@ def test_local_ogr_adapter_reads_real_gpkg_and_zipped_gpkg(tmp_path: Path) -> No
     assert len(res.rows) == 1
     assert res.rows[0]["flstkennz"] == "051234001000070000__"
     assert res.rows[0]["amtliche_flaeche"] == 2500.0
+
+
+def test_real_live_payload_regressions_by_hausumringe_be_gemarkung_bw_nora() -> None:
+    registry = load_sources_registry(Path("config/sources.yaml"), local_override_path=None)
+
+    # 1. Bavaria Hausumringe Shapefile has only integer 'ags' and no OID column
+    by_cfg = registry.states["09"]
+    b1, _ = normalize_feature(
+        RawFeature(
+            properties={"ags": 9474144},
+            geometry=box(690000, 5335000, 690010, 5335010),
+            source_crs="EPSG:25832",
+        ),
+        layer=LayerName.GEBAEUDE,
+        land_code="09",
+        state_cfg=by_cfg,
+    )
+    b2, _ = normalize_feature(
+        RawFeature(
+            properties={"ags": 9474144},
+            geometry=box(690020, 5335000, 690030, 5335010),
+            source_crs="EPSG:25832",
+        ),
+        layer=LayerName.GEBAEUDE,
+        land_code="09",
+        state_cfg=by_cfg,
+    )
+    assert b1 is not None and b2 is not None
+    assert b1["source_oid"] != b2["source_oid"]
+    assert b1["gemeinde_code"] == "09474144"
+
+    # 2. Berlin alkis:gemarkung puts code in 'name' and human name in 'namgmk'
+    be_cfg = registry.states["11"]
+    gmk, _ = normalize_feature(
+        RawFeature(
+            properties={"name": "110001", "namgmk": "Mitte", "gmk": "0001", "lan": "11"},
+            geometry=box(391000, 5819000, 391100, 5819100),
+            source_crs="EPSG:25833",
+            feature_type="alkis:gemarkung",
+        ),
+        layer=LayerName.KATASTERBEZIRKE,
+        land_code="11",
+        state_cfg=be_cfg,
+    )
+    assert gmk is not None
+    assert gmk["name"] == "Mitte"
+    assert gmk["schluessel"] == "0001"
+
+    # 3. BW nora:v_al_gebaeude and nora:v_al_tatsaechliche_nutzung real live fields
+    bw_cfg = registry.states["08"]
+    bw_geb, _ = normalize_feature(
+        RawFeature(
+            properties={
+                "gml_id": "DEBWL001",
+                "gebaeudefunktion_name": "Wohnhaus",
+                "gebaeudefunktion_kuerzel": "Whs",
+            },
+            geometry=box(510000, 5400000, 510020, 5400020),
+            source_crs="EPSG:25832",
+        ),
+        layer=LayerName.GEBAEUDE,
+        land_code="08",
+        state_cfg=bw_cfg,
+    )
+    assert bw_geb is not None
+    assert bw_geb["gebaeude_funktion"] == "Wohnhaus"
+    assert bw_geb["nutzung_text"] == "Whs"
+
+    bw_tn, _ = normalize_feature(
+        RawFeature(
+            properties={
+                "gml_id": "DEBWL002",
+                "objektname": "Weg",
+                "unterart_typ": "FKT (Funktion)",
+                "unterart_name": "Weg",
+            },
+            geometry=box(510000, 5400000, 510020, 5400020),
+            source_crs="EPSG:25832",
+        ),
+        layer=LayerName.NUTZUNG,
+        land_code="08",
+        state_cfg=bw_cfg,
+    )
+    assert bw_tn is not None
+    assert bw_tn["nutzungsart"] == "Weg"
+    assert bw_tn["nutzungsart_gruppe"] == "FKT (Funktion)"

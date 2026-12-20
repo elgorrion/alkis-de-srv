@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable
 from datetime import UTC, date, datetime
 from typing import Any
@@ -85,7 +86,9 @@ def _as_date(val: Any) -> date | None:
     return None
 
 
-def _source_oid(props: dict[str, Any], raw_hint: str | None, fallback_seed: str) -> str:
+def _source_oid(
+    props: dict[str, Any], raw_hint: str | None, fallback_seed: str, geom_wkb: bytes | None = None
+) -> str:
     oid = _pick(
         props,
         "oid",
@@ -103,6 +106,8 @@ def _source_oid(props: dict[str, Any], raw_hint: str | None, fallback_seed: str)
         return str(oid).strip()
     if raw_hint:
         return raw_hint.strip()
+    if geom_wkb is not None:
+        return f"{fallback_seed}:{hashlib.sha256(geom_wkb).hexdigest()[:16]}"
     return fallback_seed
 
 
@@ -129,26 +134,26 @@ def _map_flurstuecke(
         updated = _as_date(_pick(props, "aktualit", "aktualitaet", "beginn", "stand"))
     elif mapper == SchemaMapperKind.BW_NORA:
         raw_kennz = _as_str(_pick(props, "flurstueckskennzeichen", "flstkennz", "fsk"))
-        gmk_code = _as_str(_pick(props, "gemarkungsnummer", "gemaschl", "gmk"))
-        gmk_name = _as_str(_pick(props, "gemarkungsname", "gemarkung"))
+        gmk_code = _as_str(_pick(props, "gemarkungsnummer", "gemarkung_id", "gemaschl", "gmk"))
+        gmk_name = _as_str(_pick(props, "gemarkungsname", "gemarkung_name", "gemarkung"))
         flur = _as_str(_pick(props, "flurnummer", "flur"))
         zae = _as_str(_pick(props, "zaehler", "flstnrzae"))
         nen = _as_str(_pick(props, "nenner", "flstnrnen"))
         flaeche = _as_float(_pick(props, "amtlicheflaeche", "amtliche_flaeche", "flaeche"))
         gmd_code = _as_str(_pick(props, "gemeindeschluessel", "gemeinde_id", "gmdschl"))
-        gmd_name = _as_str(_pick(props, "gemeindename", "gemeinde"))
+        gmd_name = _as_str(_pick(props, "gemeindename", "gemeinde_name", "gemeinde"))
         lage = _as_str(_pick(props, "lagebezeichnung", "lagebeztxt"))
         tn = _as_str(_pick(props, "tatsaechlichenutzung", "tntxt"))
-        updated = _as_date(_pick(props, "beginnlebenszeitintervall", "aktualit", "stand"))
+        updated = _as_date(_pick(props, "beginnlebenszeitintervall", "beginn", "aktualit", "stand"))
     elif mapper == SchemaMapperKind.BE_ALKIS:
-        raw_kennz = _as_str(_pick(props, "flstkennz", "kennzeichen", "fsk"))
+        raw_kennz = _as_str(_pick(props, "flstkennz", "kennzeichen", "fsko", "fsk"))
         gmk_code = _as_str(_pick(props, "gmk", "gemaschl", "gemarkung_nr"))
         gmk_name = _as_str(_pick(props, "namgmk", "gemarkung"))
         flur = _as_str(_pick(props, "fln", "flur"))
         zae = _as_str(_pick(props, "zae", "zaehler"))
         nen = _as_str(_pick(props, "nen", "nenner"))
         flaeche = _as_float(_pick(props, "afl", "flaeche", "amtliche_flaeche"))
-        gmd_code = _as_str(_pick(props, "gem", "gmdschl")) or "11000000"
+        gmd_code = _as_str(_pick(props, "gem", "gdz", "gmdschl")) or "11000000"
         gmd_name = _as_str(_pick(props, "namgem", "bezirk", "gemeinde")) or "Berlin"
         lage = _as_str(_pick(props, "lagebeztxt", "lage"))
         tn = _as_str(_pick(props, "tntxt", "nutzung"))
@@ -208,28 +213,42 @@ def _map_gebaeude(
     *,
     land_code: str,
     raw_hint: str | None,
+    geom_wkb: bytes | None = None,
 ) -> dict[str, Any]:
-    oid = _source_oid(props, raw_hint, fallback_seed=f"{land_code}_geb")
+    oid = _source_oid(props, raw_hint, fallback_seed=f"{land_code}_geb", geom_wkb=geom_wkb)
     funktion = _as_str(
         _pick(
             props,
             "gebfkt",
+            "gebaeudefunktion_name",
             "gebaeudefunktion",
             "funktion",
-            "gfk",
             "bezgfk",
+            "gfk",
             "nutzart",
             "bauwerkfunktion",
         )
     )
-    nutzung = _as_str(_pick(props, "nutztxt", "nutzung", "bezeichnung", "bezgfk", "nam"))
+    nutzung = _as_str(
+        _pick(
+            props,
+            "nutztxt",
+            "nutzung",
+            "bezeichnung",
+            "bezgfk",
+            "gebaeudefunktion_kuerzel",
+            "nam",
+        )
+    )
     geschosse = _as_int(
         _pick(props, "anzahlgeschosse", "anzahlderoberirdischengeschosse", "aog", "geschosse")
     )
-    gmd_code = _as_str(_pick(props, "gmdschl", "ags", "gemeindeschluessel", "gem"))
-    gmd_name = _as_str(_pick(props, "gemeinde", "gemeindename", "namgem"))
+    gmd_code = _as_str(_pick(props, "gmdschl", "ags", "gemeindeschluessel", "gemeinde_id", "gem"))
+    if gmd_code and gmd_code.isdigit() and len(gmd_code) == 7 and land_code.startswith("0"):
+        gmd_code = gmd_code.zfill(8)
+    gmd_name = _as_str(_pick(props, "gemeinde", "gemeindename", "gemeinde_name", "namgem"))
     lage = _as_str(_pick(props, "lagebeztxt", "lagebezeichnung", "strasse", "hnr"))
-    updated = _as_date(_pick(props, "aktualit", "beginnt", "beg", "stand", "aktualitaet"))
+    updated = _as_date(_pick(props, "aktualit", "beginnt", "beginn", "beg", "stand", "aktualitaet"))
     if mapper == SchemaMapperKind.BY_OPENDATA and funktion is None:
         funktion = _as_str(_pick(props, "objart", "funktion_txt", "gfk_txt"))
     return {
@@ -254,22 +273,36 @@ def _map_nutzung(
 ) -> dict[str, Any]:
     oid = _source_oid(props, raw_hint, fallback_seed=f"{land_code}_nutz")
     gruppe = _as_str(
-        _pick(props, "nutzartgrp", "bereich", "gruppe", "nutzungsartengruppe", "objart_grp")
+        _pick(
+            props,
+            "nutzartgrp",
+            "bereich",
+            "gruppe",
+            "nutzungsartengruppe",
+            "objart_grp",
+            "unterart_typ",
+            "art",
+        )
     )
     nutzart = _as_str(
         _pick(
             props,
             "nutzart",
             "nutzungsart",
+            "objektname",
+            "bezfkt",
+            "bezveg",
+            "bezagt",
+            "bezhyd",
             "art",
             "funktion",
             "objart_txt",
             "tatsaechliche_nutzung",
         )
     )
-    bez = _as_str(_pick(props, "bez", "bezeichnung", "nutzbez", "info"))
+    bez = _as_str(_pick(props, "bez", "bezeichnung", "unterart_name", "nutzbez", "info"))
     name = _as_str(_pick(props, "name", "nam", "eigenname"))
-    updated = _as_date(_pick(props, "aktualit", "beginnt", "beg", "stand"))
+    updated = _as_date(_pick(props, "aktualit", "beginnt", "beginn", "beg", "stand"))
     if mapper == SchemaMapperKind.BY_OPENDATA and nutzart is None:
         nutzart = _as_str(_pick(props, "nutzart_txt", "tntxt"))
     return {
@@ -302,21 +335,33 @@ def _map_katasterbezirke(
                 "schluessel",
                 "flurschl" if bezirk_typ == "flur" else "gemaschl",
                 "gemarkungsnummer",
+                "gemarkung_id",
                 "flurnummer",
                 "gmk",
                 "fln",
                 "kennz",
+                "name" if mapper == SchemaMapperKind.BE_ALKIS else "schluessel",
             )
         )
         or f"{land_code}0000"
     )
     name = _as_str(
-        _pick(props, "name", "gemarkung", "namgmk", "gemarkungsname", "bezeichnung", "flur")
+        _pick(
+            props,
+            "namgmk",
+            "gemarkungsname",
+            "gemarkung_name",
+            "gemarkung",
+            "gmk_name",
+            "name",
+            "bezeichnung",
+            "flur",
+        )
     )
-    gmd_code = _as_str(_pick(props, "gmdschl", "ags", "gemeindeschluessel"))
-    gmd_name = _as_str(_pick(props, "gemeinde", "gemeindename", "namgem"))
+    gmd_code = _as_str(_pick(props, "gmdschl", "ags", "gemeindeschluessel", "gemeinde_id"))
+    gmd_name = _as_str(_pick(props, "gemeinde", "gemeindename", "gemeinde_name", "namgem"))
     oid = _source_oid(props, raw_hint, fallback_seed=f"{land_code}_{bezirk_typ}_{schluessel}")
-    updated = _as_date(_pick(props, "aktualit", "beginnt", "beg", "stand"))
+    updated = _as_date(_pick(props, "aktualit", "beginnt", "beginn", "beg", "stand"))
     if mapper == SchemaMapperKind.BY_OPENDATA and name is None:
         name = _as_str(_pick(props, "gmk_name", "gemarkung_txt"))
     return {
@@ -372,20 +417,34 @@ def _map_verwaltungseinheiten(
                     "gmdschl",
                     "ags",
                     "ars",
+                    "gemeinde_id",
                     "kreisschl",
+                    "kreis_id",
                     "landschl",
                     "gemeindeschluessel",
+                    "name" if mapper == SchemaMapperKind.BE_ALKIS else "schluessel",
                 )
             )
             or land_code
         )
         name = (
             _as_str(
-                _pick(props, "name", "gemeinde", "kreis", "land", "namgem", "gen", "bezeichnung")
+                _pick(
+                    props,
+                    "namgem",
+                    "gemeinde_name",
+                    "gemeinde",
+                    "kreis_name",
+                    "kreis",
+                    "land",
+                    "gen",
+                    "name",
+                    "bezeichnung",
+                )
             )
             or land_name
         )
-        updated = _as_date(_pick(props, "aktualit", "beginnt", "beg", "stand"))
+        updated = _as_date(_pick(props, "aktualit", "beginnt", "beginn", "beg", "stand"))
 
     oid = _source_oid(props, raw_hint, fallback_seed=f"{land_code}_{ebene}_{schluessel}")
     return {
@@ -439,7 +498,11 @@ def normalize_feature(
         record["label_pt"] = compute_label_point(geom)
     elif layer == LayerName.GEBAEUDE:
         record = _map_gebaeude(
-            active_mapper, props, land_code=land_code, raw_hint=raw.source_oid_hint
+            active_mapper,
+            props,
+            land_code=land_code,
+            raw_hint=raw.source_oid_hint,
+            geom_wkb=geom.wkb,
         )
     elif layer == LayerName.NUTZUNG:
         record = _map_nutzung(

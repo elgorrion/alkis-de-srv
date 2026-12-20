@@ -3,7 +3,7 @@
 # Operator overrides (e.g. BYO licensed Bavaria access or local extracts) belong
 # in gitignored config/sources.local.yaml and are deep-merged at load time.
 schema_version: 1
-default_schedule: monthly
+default_schedule: quarterly
 
 license_urls:
   "CC BY 4.0": "https://creativecommons.org/licenses/by/4.0/"
@@ -15,7 +15,7 @@ base_boundaries:
   bkg_vg250:
     name: "BKG VG250 (Base Boundaries)"
     native_crs: EPSG:25832
-    schedule: monthly
+    schedule: quarterly
     adapter: bulk_gpkg_index
     schema_mapper: bkg_vg250
     url: https://daten.gdz.bkg.bund.de/produkte/vg/vg250_ebenen_0101/aktuell/vg250_01-01.utm32s.gpkg.ebenen.zip
@@ -34,7 +34,7 @@ states:
     name: Schleswig-Holstein
     iso_code: DE-SH
     native_crs: EPSG:25832
-    schedule: monthly
+    schedule: quarterly
     license_id: "CC BY 4.0"
     attribution: "© GeoBasis-DE/LVermGeo SH/CC BY 4.0"
     schema_mapper: ave
@@ -75,7 +75,7 @@ states:
     name: Hamburg
     iso_code: DE-HH
     native_crs: EPSG:25832
-    schedule: weekly
+    schedule: quarterly
     license_id: "dl-de/by-2-0"
     attribution: "Freie und Hansestadt Hamburg, Landesbetrieb Geoinformation und Vermessung (LGV)"
     schema_mapper: ave
@@ -121,7 +121,7 @@ states:
     name: Niedersachsen
     iso_code: DE-NI
     native_crs: EPSG:25832
-    schedule: monthly
+    schedule: quarterly
     license_id: "CC BY 4.0"
     attribution: "LGLN (<YYYY>) Creative Commons Namensnennung – 4.0 International (CC BY 4.0)"
     schema_mapper: ave
@@ -172,7 +172,7 @@ states:
     name: Bremen
     iso_code: DE-HB
     native_crs: EPSG:25832
-    schedule: weekly
+    schedule: quarterly
     license_id: "CC BY 4.0"
     attribution: "GeoBremen (<YYYY>) Creative Commons Namensnennung – 4.0 International (CC BY 4.0)"
     schema_mapper: hb_ax
@@ -219,7 +219,7 @@ states:
     name: Nordrhein-Westfalen
     iso_code: DE-NW
     native_crs: EPSG:25832
-    schedule: monthly
+    schedule: quarterly
     license_id: "dl-de/zero-2-0"
     attribution: "Geobasis NRW (dl-de/zero-2-0 — keine Namensnennung erforderlich)"
     schema_mapper: ave
@@ -265,7 +265,7 @@ states:
     name: Hessen
     iso_code: DE-HE
     native_crs: EPSG:25832
-    schedule: monthly
+    schedule: quarterly
     license_id: "HVGG Open (zero-equivalent)"
     attribution: "Hessische Verwaltung für Bodenmanagement und Geoinformation (HVBG) — kostenfrei gem. § 24 HVGG"
     schema_mapper: ave
@@ -311,7 +311,7 @@ states:
     name: Rheinland-Pfalz
     iso_code: DE-RP
     native_crs: EPSG:25832
-    schedule: monthly
+    schedule: quarterly
     license_id: "dl-de/by-2-0"
     attribution: "© GeoBasis-DE / LVermGeoRP (<YYYY>), dl-de/by-2-0, http://www.lvermgeo.rlp.de [Daten bearbeitet]"
     schema_mapper: ave
@@ -356,7 +356,7 @@ states:
     name: Baden-Württemberg
     iso_code: DE-BW
     native_crs: EPSG:25832
-    schedule: monthly
+    schedule: quarterly
     license_id: "dl-de/by-2-0"
     attribution: "LGL-BW (<YYYY>) Datenlizenz Deutschland - Namensnennung - Version 2.0, www.lgl-bw.de"
     schema_mapper: bw_nora
@@ -402,7 +402,7 @@ states:
     name: Bayern
     iso_code: DE-BY
     native_crs: EPSG:25832
-    schedule: monthly
+    schedule: quarterly
     license_id: "CC BY 4.0"
     attribution: "© Bayerische Vermessungsverwaltung (<YYYY>), CC BY 4.0"
     schema_mapper: by_opendata
@@ -457,7 +457,7 @@ states:
     name: Saarland
     iso_code: DE-SL
     native_crs: EPSG:25832
-    schedule: weekly
+    schedule: quarterly
     license_id: "dl-de/by-2-0"
     attribution: "© GeoBasis DE/LVGL-SL (<YYYY>), dl-de/by-2-0"
     schema_mapper: sl_arcgis
@@ -503,7 +503,7 @@ states:
     name: Berlin
     iso_code: DE-BE
     native_crs: EPSG:25833
-    schedule: weekly
+    schedule: quarterly
     license_id: "dl-de/zero-2-0"
     attribution: "Senatsverwaltung für Stadtentwicklung, Bauen und Wohnen Berlin (dl-de/zero-2-0)"
     schema_mapper: be_alkis
@@ -549,7 +549,7 @@ states:
     name: Brandenburg
     iso_code: DE-BB
     native_crs: EPSG:25833
-    schedule: monthly
+    schedule: quarterly
     license_id: "dl-de/by-2-0"
     attribution: "© GeoBasis-DE/LGB, dl-de/by-2-0, (Daten geändert)"
     schema_mapper: ave
@@ -600,7 +600,7 @@ states:
     name: Mecklenburg-Vorpommern
     iso_code: DE-MV
     native_crs: EPSG:25833
-    schedule: monthly
+    schedule: quarterly
     license_id: "dl-de/by-2-0"
     attribution: "© GeoBasis-DE/M-V <YYYY>"
     schema_mapper: ave
@@ -646,7 +646,7 @@ states:
     name: Sachsen
     iso_code: DE-SN
     native_crs: EPSG:25833
-    schedule: monthly
+    schedule: quarterly
     license_id: "dl-de/by-2-0"
     attribution: "Landesamt für Geobasisinformation Sachsen (GeoSN) (https://geoportal.sachsen.de/cps/geosn.html)"
     schema_mapper: ave
@@ -692,7 +692,7 @@ states:
     name: Sachsen-Anhalt
     iso_code: DE-ST
     native_crs: EPSG:25832
-    schedule: monthly
+    schedule: quarterly
     license_id: "dl-de/by-2-0"
     attribution: "© GeoBasis-DE / LVermGeo LSA (<YYYY>)"
     verification_note: Verify exact verbatim Quellenvermerk on lvermgeo.sachsen-anhalt.de before public release.
@@ -735,7 +735,7 @@ states:
     name: Thüringen
     iso_code: DE-TH
     native_crs: EPSG:25832
-    schedule: monthly
+    schedule: quarterly
     license_id: "CC BY 4.0"
     attribution: "© GDI-Th (CC BY 4.0)"
     schema_mapper: ave

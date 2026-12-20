@@ -4,20 +4,33 @@
 
 ## One-Click Setup (`.qlr`)
 
-1. Download the live QGIS Layer Definition from your server:
-   ```text
-   http://localhost:8080/v1/qgis/alkis-de.qlr
-   ```
-2. Drag and drop `alkis-de.qlr` onto the QGIS Layers panel (or use **Layer → Add from Layer Definition File…**).
+Download the live QGIS Layer Definition matching your project's ETRS89 UTM zone:
+
+```text
+# West / Center / South Germany (EPSG:25832 — default):
+http://localhost:8080/v1/qgis/alkis-de.qlr?crs=EPSG:25832
+
+# Eastern Germany: BE, BB, MV, SN (EPSG:25833):
+http://localhost:8080/v1/qgis/alkis-de.qlr?crs=EPSG:25833
+```
+
+Drag and drop `alkis-de.qlr` onto the QGIS Layers panel (or use **Layer → Add from Layer Definition File…**).
 
 In the `central` profile, this adds a single group containing:
 
-- **ALKIS DE — Vector Tiles (All 5 Layers):** Smooth cartographic rendering across all of Germany (`flurstuecke`, deduplicated `flurstuecke_labels`, `gebaeude`, `nutzung`, `katasterbezirke`, `verwaltungseinheiten`, `coverage_status`) styled via `/v1/styles/alkis-cadastre.style.json`.
-- **ALKIS DE — Flurstücke Exact (OAPIF ≤ 1:5000):** Exact unclipped `EPSG:25832` parcel geometries for Identify, Snapping, Selection, and Attribute Table queries, scale-gated to ≤ 1:5,000.
+- **ALKIS DE — Vector Tiles (Visual Overview, EPSG:3857):** Fast cartographic rendering across Germany (`flurstuecke`, deduplicated `flurstuecke_labels`, `gebaeude`, `nutzung`, `katasterbezirke`, `verwaltungseinheiten`, `coverage_status`) styled via `/v1/styles/alkis-cadastre.style.json`.
+- **ALKIS DE — Flurstücke Exact (`EPSG:25832` / `EPSG:25833`, ≤ 1:5000):** Exact unclipped ETRS89 parcel geometries for Identify, Snapping, Selection, and Attribute Table queries, scale-gated to ≤ 1:5,000.
 - **ALKIS DE — Coverage & Attribution Status:** Per-state coverage polygons distinguishing full open vectors, derived layers, and Bavaria's raster fallback.
-- **ALKIS BY — Parzellarkarte Raster Fallback (No Parcel Numbers):** Cached WMTS layer clipped strictly to Bavaria's boundary.
+- **ALKIS BY — Parzellarkarte Raster Fallback (`EPSG:25832`, No Parcel Numbers):** Cached WMTS layer in native `EPSG:25832` (`utm32n`, no double raster resampling) clipped strictly to Bavaria's official BKG VG250 boundary.
 
 In the `lite` profile, `.qlr` includes Bavaria's WMTS fallback and `/v1/coverage` without broken `/tiles` or `/ogc` URLs.
+
+## Geodetic Accuracy & CRS Discipline
+
+- **Project CRS:** Set your QGIS project CRS to `EPSG:25832` (west/center/south, 12 states) or `EPSG:25833` (Berlin, Brandenburg, Mecklenburg-Vorpommern, Saxony). Both share the **ETRS89 (GRS 1980)** datum, so `EPSG:25832 ↔ EPSG:25833` reprojection in `/ogc` is sub-millimetre reversible without datum shift.
+- **Ellipsoidal measurements:** Enable ellipsoidal distance/area measurements on **`GRS 1980 (EPSG:7019)`** under *Project → Properties → General → Measurements* so measurements remain unaffected by UTM zone scale factors.
+- **Official parcel area:** Always read the **`amtliche_flaeche`** attribute (verbatim official cadastral area in m²), never planar `$area`.
+- **Snapping and coordinate readout:** Use the **OAPIF Exact** layer (`EPSG:25832`/`EPSG:25833`), never the `EPSG:3857` Vector Tiles layer and never `CRS84` / `EPSG:4326` (ETRS89↔WGS84 plate drift is ~0.7–0.9 m; MVT tiles quantize vertices to ~0.3 m at z=15).
 
 ## Attribution for Prints & Exports
 
