@@ -207,17 +207,14 @@ states:
         paging: false
         count_default: null
       katasterbezirke:
-        capability: open_vector_full
-        adapter: quadtree_wfs
-        url: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkishb_wfs_sf
-        feature_type: adv:AX_Gemarkung
-        paging: false
-        count_default: null
+        capability: open_vector_derived
+        adapter: sql_derived
+        derived_from: flurstuecke
       verwaltungseinheiten:
         capability: open_vector_full
         adapter: quadtree_wfs
         url: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkishb_wfs_sf
-        feature_type: adv:AX_Gemeinde
+        feature_type: adv:AX_KommunalesGebiet
         paging: false
         count_default: null
 
