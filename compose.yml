@@ -21,6 +21,10 @@ services:
       - -c
       - work_mem=${POSTGRES_WORK_MEM:-32MB}
       - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-4GB}
+      - -c
+      - random_page_cost=${POSTGRES_RANDOM_PAGE_COST:-1.5}
+      - -c
       - max_wal_size=${POSTGRES_MAX_WAL_SIZE:-2GB}
       - -c
       - max_connections=${POSTGRES_MAX_CONNECTIONS:-150}

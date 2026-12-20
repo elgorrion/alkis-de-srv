@@ -4,6 +4,11 @@ listen_addresses: "0.0.0.0:3000"
 route_prefix: "/tiles"
 worker_processes: 4
 
+cache:
+  size_mb: 1280
+  tile_size_mb: 1024
+  tile_expiry: 24h
+
 postgres:
   connection_string: ${DATABASE_URL}
   pool_size: 20

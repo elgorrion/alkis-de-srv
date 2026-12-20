@@ -57,7 +57,21 @@ def test_central_qgis_qlr_style_and_qml_xml_are_valid() -> None:
         for opt in root.findall(".//maplayers/maplayer/renderer-v2//Option[@name='style']")
     ]
     assert oapif_styles == ["no", "no"]
+    # OAPIF Exact is opt-in (Unchecked) with modern QGIS 3.x minScale/maxScale and pageSize=1000
+    exact_tree = root.find(".//layer-tree-layer[@id='alkis_de_oapif_flurstuecke']")
+    assert exact_tree is not None and exact_tree.attrib["checked"] == "Qt::Unchecked"
+    exact_ml = next(
+        el
+        for el in root.findall(".//maplayers/maplayer")
+        if el.findtext("id") == "alkis_de_oapif_flurstuecke"
+    )
+    assert exact_ml.attrib["hasScaleBasedVisibilityFlag"] == "1"
+    assert exact_ml.attrib["minScale"] == "1501"
+    assert exact_ml.attrib["maxScale"] == "0"
+    assert exact_ml.attrib["labelsEnabled"] == "0"
     qlr_text = qlr_resp.text
+    assert "zmin=4&amp;zmax=16" in qlr_text
+    assert "pageSize='1000'" in qlr_text
     assert "https://alkis.example.org/cadastre/tiles/mvt_alkis/" in qlr_text
     assert "https://alkis.example.org/cadastre/ogc" in qlr_text
     assert "srsname='EPSG:25832'" in qlr_text
@@ -84,6 +98,12 @@ def test_central_qgis_qlr_style_and_qml_xml_are_valid() -> None:
     assert style["sources"]["alkis"]["tiles"] == [
         "https://alkis.example.org/cadastre/tiles/mvt_alkis/{z}/{x}/{y}"
     ]
+    assert style["sources"]["alkis"]["maxzoom"] == 16
+    assert style["sources"]["alkis_nutzung"]["tiles"] == [
+        "https://alkis.example.org/cadastre/tiles/mvt_nutzung/{z}/{x}/{y}"
+    ]
+    assert style["sources"]["alkis_nutzung"]["minzoom"] == 13
+    assert style["sources"]["alkis_nutzung"]["maxzoom"] == 16
     source_layers = {layer["source-layer"] for layer in style["layers"]}
     assert {
         "flurstuecke",

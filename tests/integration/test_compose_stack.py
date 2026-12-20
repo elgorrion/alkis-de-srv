@@ -293,14 +293,26 @@ def test_full_central_stack_swap_isolation_mvt_oapif_and_bavaria_wmts() -> None:
             assert remaining == []
 
     with httpx.Client(base_url=GATEWAY_URL, timeout=15.0) as client:
-        # 4. Verify MVT protobuf tile at the 25832+25833 border contains BOTH NI ('03') & BB ('12')
-        tx, ty = _xyz_for_25832_point(645052.0, 5885025.0, zoom=15)
-        mvt_resp = client.get(f"/tiles/mvt_alkis/15/{tx}/{ty}")
-        assert mvt_resp.status_code == 200
-        decoded = mapbox_vector_tile.decode(mvt_resp.content)
-        assert "flurstuecke" in decoded
-        assert "flurstuecke_labels" in decoded
-        codes_in_tile = {f["properties"]["land_code"] for f in decoded["flurstuecke"]["features"]}
+        # 4. Verify progressive MVT LOD at the 25832+25833 border:
+        #    z15 emits lean geometry-only parcels + 1-attr labels; z16 adds Identify flstkennz.
+        tx15, ty15 = _xyz_for_25832_point(645052.0, 5885025.0, zoom=15)
+        mvt_z15 = client.get(f"/tiles/mvt_alkis/15/{tx15}/{ty15}")
+        assert mvt_z15.status_code == 200
+        decoded_z15 = mapbox_vector_tile.decode(mvt_z15.content)
+        assert "flurstuecke" in decoded_z15
+        assert "flurstuecke_labels" in decoded_z15
+        assert len(decoded_z15["flurstuecke"]["features"]) >= 2
+        assert all(not f["properties"] for f in decoded_z15["flurstuecke"]["features"])
+
+        tx16, ty16 = _xyz_for_25832_point(645052.0, 5885025.0, zoom=16)
+        mvt_z16 = client.get(f"/tiles/mvt_alkis/16/{tx16}/{ty16}")
+        assert mvt_z16.status_code == 200
+        decoded_z16 = mapbox_vector_tile.decode(mvt_z16.content)
+        codes_in_tile = {
+            str(f["properties"]["flstkennz"])[:2]
+            for f in decoded_z16["flurstuecke"]["features"]
+            if "flstkennz" in f["properties"]
+        }
         assert {"03", "12"}.issubset(codes_in_tile)
 
         # 5. Verify pygeoapi OAPIF Part 2 Content-Crs header for EPSG:25832

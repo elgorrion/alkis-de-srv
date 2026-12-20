@@ -12,9 +12,9 @@
         </Option>
       </customproperties>
       {% if profile == "central" %}
-      <layer-tree-layer id="alkis_de_mvt" name="ALKIS DE — Vector Tiles (Visual Overview, EPSG:3857)" providerKey="xyzvectortiles" checked="Qt::Checked" source="type=xyz&amp;url={{ base_url }}/tiles/mvt_alkis/%7Bz%7D/%7Bx%7D/%7By%7D&amp;zmin=4&amp;zmax=18&amp;styleUrl={{ base_url }}/v1/styles/alkis-cadastre.style.json"/>
-      <layer-tree-layer id="alkis_de_oapif_flurstuecke" name="ALKIS DE — Flurstücke Exact ({{ vector_crs }}, ≤ 1:5000)" providerKey="OAPIF" checked="Qt::Checked" source="pagingEnabled='true' restrictToRequestBBOX='1' srsname='{{ vector_crs }}' typename='flurstuecke' url='{{ base_url }}/ogc'"/>
-      <layer-tree-layer id="alkis_de_oapif_coverage" name="ALKIS DE — Coverage &amp; Attribution Status ({{ vector_crs }})" providerKey="OAPIF" checked="Qt::Unchecked" source="pagingEnabled='true' restrictToRequestBBOX='1' srsname='{{ vector_crs }}' typename='coverage_status' url='{{ base_url }}/ogc'"/>
+      <layer-tree-layer id="alkis_de_mvt" name="ALKIS DE — Vector Tiles (Visual Overview, EPSG:3857)" providerKey="xyzvectortiles" checked="Qt::Checked" source="type=xyz&amp;url={{ base_url }}/tiles/mvt_alkis/%7Bz%7D/%7Bx%7D/%7By%7D&amp;zmin=4&amp;zmax=16&amp;styleUrl={{ base_url }}/v1/styles/alkis-cadastre.style.json"/>
+      <layer-tree-layer id="alkis_de_oapif_flurstuecke" name="ALKIS DE — Flurstücke Exact ({{ vector_crs }}, ≤ 1:1500)" providerKey="OAPIF" checked="Qt::Unchecked" source="pageSize='1000' pagingEnabled='true' restrictToRequestBBOX='1' srsname='{{ vector_crs }}' typename='flurstuecke' url='{{ base_url }}/ogc'"/>
+      <layer-tree-layer id="alkis_de_oapif_coverage" name="ALKIS DE — Coverage &amp; Attribution Status ({{ vector_crs }})" providerKey="OAPIF" checked="Qt::Unchecked" source="pageSize='1000' pagingEnabled='true' restrictToRequestBBOX='1' srsname='{{ vector_crs }}' typename='coverage_status' url='{{ base_url }}/ogc'"/>
       {% endif %}
       <layer-tree-layer id="alkis_by_parzellarkarte_wmts" name="ALKIS BY — Parzellarkarte Raster Fallback (EPSG:25832, No Parcel Numbers)" providerKey="wms" checked="Qt::Checked" source="contextualWMSLegend=0&amp;crs=EPSG:25832&amp;dpiMode=7&amp;format=image/png&amp;layers=by_parzellarkarte_grau&amp;styles=default&amp;tileMatrixSet=utm32n&amp;url={{ base_url }}/raster/wmts/1.0.0/WMTSCapabilities.xml"/>
     </layer-tree-group>
@@ -24,14 +24,14 @@
     <maplayer type="vector-tile" autoRefreshEnabled="0">
       <id>alkis_de_mvt</id>
       <layername>ALKIS DE — Vector Tiles (Visual Overview, EPSG:3857)</layername>
-      <datasource>type=xyz&amp;url={{ base_url }}/tiles/mvt_alkis/%7Bz%7D/%7Bx%7D/%7By%7D&amp;zmin=4&amp;zmax=18&amp;styleUrl={{ base_url }}/v1/styles/alkis-cadastre.style.json</datasource>
+      <datasource>type=xyz&amp;url={{ base_url }}/tiles/mvt_alkis/%7Bz%7D/%7Bx%7D/%7By%7D&amp;zmin=4&amp;zmax=16&amp;styleUrl={{ base_url }}/v1/styles/alkis-cadastre.style.json</datasource>
       <provider>xyzvectortiles</provider>
       <srs><spatialrefsys><authid>EPSG:3857</authid></spatialrefsys></srs>
     </maplayer>
-    <maplayer type="vector" hasScaleBasedVisibilityFlag="1" minimumScale="5000" maximumScale="1" labelsEnabled="1">
+    <maplayer type="vector" hasScaleBasedVisibilityFlag="1" minScale="1501" maxScale="0" labelsEnabled="0">
       <id>alkis_de_oapif_flurstuecke</id>
-      <layername>ALKIS DE — Flurstücke Exact ({{ vector_crs }}, ≤ 1:5000)</layername>
-      <datasource>pagingEnabled='true' restrictToRequestBBOX='1' srsname='{{ vector_crs }}' typename='flurstuecke' url='{{ base_url }}/ogc'</datasource>
+      <layername>ALKIS DE — Flurstücke Exact ({{ vector_crs }}, ≤ 1:1500)</layername>
+      <datasource>pageSize='1000' pagingEnabled='true' restrictToRequestBBOX='1' srsname='{{ vector_crs }}' typename='flurstuecke' url='{{ base_url }}/ogc'</datasource>
       <provider>OAPIF</provider>
       <srs><spatialrefsys><authid>{{ vector_crs }}</authid></spatialrefsys></srs>
       <renderer-v2 type="singleSymbol" enableorderby="0" symbollevels="0" forceraster="0">
@@ -62,7 +62,7 @@
     <maplayer type="vector">
       <id>alkis_de_oapif_coverage</id>
       <layername>ALKIS DE — Coverage &amp; Attribution Status ({{ vector_crs }})</layername>
-      <datasource>pagingEnabled='true' restrictToRequestBBOX='1' srsname='{{ vector_crs }}' typename='coverage_status' url='{{ base_url }}/ogc'</datasource>
+      <datasource>pageSize='1000' pagingEnabled='true' restrictToRequestBBOX='1' srsname='{{ vector_crs }}' typename='coverage_status' url='{{ base_url }}/ogc'</datasource>
       <provider>OAPIF</provider>
       <srs><spatialrefsys><authid>{{ vector_crs }}</authid></spatialrefsys></srs>
       <renderer-v2 type="singleSymbol" enableorderby="0" symbollevels="0" forceraster="0">
@@ -83,7 +83,7 @@
       </renderer-v2>
     </maplayer>
     {% endif %}
-    <maplayer type="raster" hasScaleBasedVisibilityFlag="1" minimumScale="25000" maximumScale="1">
+    <maplayer type="raster" hasScaleBasedVisibilityFlag="1" minScale="25001" maxScale="0">
       <id>alkis_by_parzellarkarte_wmts</id>
       <layername>ALKIS BY — Parzellarkarte Raster Fallback (EPSG:25832, No Parcel Numbers)</layername>
       <datasource>contextualWMSLegend=0&amp;crs=EPSG:25832&amp;dpiMode=7&amp;format=image/png&amp;layers=by_parzellarkarte_grau&amp;styles=default&amp;tileMatrixSet=utm32n&amp;url={{ base_url }}/raster/wmts/1.0.0/WMTSCapabilities.xml</datasource>

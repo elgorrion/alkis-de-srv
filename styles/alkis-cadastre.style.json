@@ -11,7 +11,16 @@
         "{{PUBLIC_BASE_URL}}/tiles/mvt_alkis/{z}/{x}/{y}"
       ],
       "minzoom": 4,
-      "maxzoom": 18,
+      "maxzoom": 16,
+      "attribution": "GeoBasis-DE / Landesvermessungsverwaltungen (see /v1/attributions)"
+    },
+    "alkis_nutzung": {
+      "type": "vector",
+      "tiles": [
+        "{{PUBLIC_BASE_URL}}/tiles/mvt_nutzung/{z}/{x}/{y}"
+      ],
+      "minzoom": 13,
+      "maxzoom": 16,
       "attribution": "GeoBasis-DE / Landesvermessungsverwaltungen (see /v1/attributions)"
     }
   },
@@ -33,9 +42,9 @@
     {
       "id": "nutzung-fill",
       "type": "fill",
-      "source": "alkis",
+      "source": "alkis_nutzung",
       "source-layer": "nutzung",
-      "minzoom": 10,
+      "minzoom": 13,
       "layout": {
         "visibility": "none"
       },
@@ -98,7 +107,7 @@
       "type": "fill",
       "source": "alkis",
       "source-layer": "gebaeude",
-      "minzoom": 13,
+      "minzoom": 14,
       "layout": {
         "visibility": "none"
       },
@@ -112,7 +121,7 @@
       "type": "line",
       "source": "alkis",
       "source-layer": "gebaeude",
-      "minzoom": 13,
+      "minzoom": 14,
       "paint": {
         "line-color": "#71717a",
         "line-width": 0.65
@@ -123,14 +132,14 @@
       "type": "line",
       "source": "alkis",
       "source-layer": "flurstuecke",
-      "minzoom": 13,
+      "minzoom": 14,
       "paint": {
         "line-color": "#18181b",
         "line-width": [
           "interpolate",
           ["linear"],
           ["zoom"],
-          13, 0.35,
+          14, 0.45,
           15, 0.75,
           17, 1.1
         ]
