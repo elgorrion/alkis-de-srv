@@ -146,6 +146,13 @@ def _map_flurstuecke(
         flur = _as_str(_pick(props, "flurschl", "flur", "flurnr", "fln"))
         zae = _as_str(_pick(props, "flstnrzae", "zaehler", "zae", "fsn__zae"))
         nen = _as_str(_pick(props, "flstnrnen", "nenner", "nen", "fsn__nen"))
+        if zae is None:
+            flurstnr = _as_str(_pick(props, "flurstnr", "flurstuecksnummer"))
+            if flurstnr:
+                parts = flurstnr.split("/", 1)
+                zae = parts[0].strip() or None
+                if nen is None and len(parts) > 1:
+                    nen = parts[1].strip() or None
         flaeche = _as_float(
             _pick(props, "flaeche", "amtlicheflaeche", "amtliche_flaeche", "afl")
         )

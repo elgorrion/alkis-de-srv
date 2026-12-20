@@ -115,10 +115,8 @@ def extract_state_polygons_from_vg250(
         sn_l_idx = (
             fields_lower.index("sn_l") if "sn_l" in fields_lower else fields_lower.index("ags")
         )
-        gf_idx = fields_lower.index("gf") if "gf" in fields_lower else None
 
         grouped: dict[str, list[Any]] = {code: [] for code in ALL_STATE_CODES}
-        fallback_all: dict[str, list[Any]] = {code: [] for code in ALL_STATE_CODES}
 
         for i in range(len(geoms_wkb)):
             raw_code = str(field_data[sn_l_idx][i]).strip()
@@ -128,20 +126,13 @@ def extract_state_polygons_from_vg250(
             wkb = geoms_wkb[i]
             if wkb is None:
                 continue
-            geom = from_wkb(wkb)
-            fallback_all[code].append(geom)
-            # GF == 4 in BKG VG250 represents land + inland waters (excludes North/Baltic Sea)
-            if gf_idx is not None:
-                gf_val = field_data[gf_idx][i]
-                if hasattr(gf_val, "item"):
-                    gf_val = gf_val.item()
-                if int(gf_val) != 4:
-                    continue
-            grouped[code].append(geom)
+            # Include all BKG VG250 GF classes (land, inland waters, coastal/harbor territories)
+            # so legitimate coastal/port parcels (NI/HB Bremerhaven, MV Stettiner Haff, SH) pass.
+            grouped[code].append(from_wkb(wkb))
 
         result: dict[str, MultiPolygon] = {}
         for code in ALL_STATE_CODES:
-            parts = grouped[code] or fallback_all[code]
+            parts = grouped[code]
             if not parts:
                 raise RuntimeError(f"BKG VG250 missing state boundary for land_code={code}")
             merged = unary_union(parts)
