@@ -115,7 +115,7 @@ def parse_wfs_response(
 ) -> WfsPage:
     """Parse WFS 2.0 response in GeoJSON or GML 3.2 XML into a WfsPage."""
     stripped = content.lstrip()
-    if "json" in content_type.lower() or stripped.startswith(b"{"):
+    if stripped.startswith(b"{"):
         payload = json.loads(content.decode("utf-8"))
         raw_features = payload.get("features", [])
         features: list[RawFeature] = []
@@ -315,9 +315,9 @@ class PagedWfsAdapter(SourceAdapter):
                     resp = client.get(layer_cfg.url, params=params)
                     if use_json and (
                         resp.status_code >= 400
-                        or "json" not in resp.headers.get("content-type", "").lower()
+                        or not resp.content.lstrip().startswith(b"{")
                     ):
-                        # Server does not support GeoJSON (e.g. BW GML 3.2) -> fallback to GML
+                        # Server does not support GeoJSON (e.g. BW/SL GML 3.2) -> fallback to GML
                         use_json = False
                         params.pop("OUTPUTFORMAT", None)
                         resp = client.get(layer_cfg.url, params=params)
