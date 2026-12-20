@@ -14,7 +14,6 @@ from shapely.geometry import (
     MultiPolygon,
     Point,
     Polygon,
-    box,
     shape,
 )
 from shapely.geometry.base import BaseGeometry
@@ -165,18 +164,27 @@ def check_within_state_bounds(
     reference_boundary: BaseGeometry | None = None,
     prepared_boundary: BaseGeometry | None = None,
 ) -> bool:
-    """Assert that a canonical EPSG:25832 geometry fits within state boundary + tolerance."""
+    """Assert that a canonical EPSG:25832 geometry stays inside the state's bounds.
+
+    Every geometry must fit within ``bbox_25832`` (± ``tolerance_m``). When an official
+    BKG VG250 ``reference_boundary`` (or pre-buffered ``prepared_boundary``) is provided,
+    the geometry must also intersect the buffered state polygon — rejecting detached
+    misplaced features in bbox corners while allowing legitimate coastal/estuary polygons
+    (such as ALKIS tidal flats / ``AX_Meer``) anchored on the coastline.
+    """
     if geom.is_empty:
         return False
-    if prepared_boundary is not None:
-        return bool(prepared_boundary.contains(geom))
-    if reference_boundary is not None and not reference_boundary.is_empty:
-        return bool(reference_boundary.buffer(tolerance_m).contains(geom))
     minx, miny, maxx, maxy = bbox_25832
-    envelope = box(
-        minx - tolerance_m,
-        miny - tolerance_m,
-        maxx + tolerance_m,
-        maxy + tolerance_m,
-    )
-    return bool(envelope.contains(geom))
+    g_minx, g_miny, g_maxx, g_maxy = geom.bounds
+    if (
+        g_minx < minx - tolerance_m
+        or g_miny < miny - tolerance_m
+        or g_maxx > maxx + tolerance_m
+        or g_maxy > maxy + tolerance_m
+    ):
+        return False
+    if prepared_boundary is not None:
+        return bool(prepared_boundary.intersects(geom))
+    if reference_boundary is not None and not reference_boundary.is_empty:
+        return bool(reference_boundary.buffer(tolerance_m).intersects(geom))
+    return True

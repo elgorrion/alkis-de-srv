@@ -491,6 +491,20 @@ def test_direct_bulk_last_modified_uses_if_modified_since_and_reference_boundary
             reference_boundary=ref_poly,
         )
 
+    # Coastal/estuary polygon touching ref_poly and inside bbox_25832 is accepted
+    from alkis_de_srv.normalize.crs import check_within_state_bounds, prepare_buffered_boundary
+
+    coastal_poly = MultiPolygon([box(369000, 5650000, 375000, 5652000)])
+    prep = prepare_buffered_boundary(ref_poly)
+    assert check_within_state_bounds(
+        coastal_poly, nw_cfg.bbox_25832, prepared_boundary=prep
+    )
+    # Polygon extending outside state bbox_25832 is still rejected even if touching ref_poly
+    oversized_poly = MultiPolygon([box(369000, 5650000, 900000, 5652000)])
+    assert not check_within_state_bounds(
+        oversized_poly, nw_cfg.bbox_25832, prepared_boundary=prep
+    )
+
 
 def test_legacy_untyped_validators_and_wfs_premature_empty_page() -> None:
     from alkis_de_srv.adapters import AdapterError
