@@ -38,7 +38,7 @@ _STAC_DATE_SUFFIX_RE = re.compile(r"^(.+?)_(\d{6,8})$")
 
 _LAYER_MATCH_HINTS: dict[LayerName, tuple[str, ...]] = {
     LayerName.FLURSTUECKE: ("flurst", "parcel"),
-    LayerName.GEBAEUDE: ("gebaeud", "bauwerk", "hausumr", "hu_"),
+    LayerName.GEBAEUDE: ("gebaeud", "gebaued", "bauwerk", "hausumr", "hu_"),
     LayerName.NUTZUNG: ("nutzung", "tn_", "tatsaech"),
     LayerName.KATASTERBEZIRKE: ("kataster", "gemarkung", "flur"),
     LayerName.VERWALTUNGSEINHEITEN: ("verwaltung", "gemeinde", "kreis", "vg250"),

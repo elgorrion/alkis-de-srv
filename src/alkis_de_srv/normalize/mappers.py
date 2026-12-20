@@ -108,6 +108,7 @@ def _source_oid(
     oid = _pick(
         props,
         "oid",
+        "oi",
         "gml_id",
         "gmlid",
         "uuid",
@@ -138,15 +139,17 @@ def _map_flurstuecke(
     raw_hint: str | None,
 ) -> dict[str, Any]:
     if mapper in (SchemaMapperKind.AVE, SchemaMapperKind.SL_ARCGIS, SchemaMapperKind.BY_OPENDATA):
-        raw_kennz = _as_str(_pick(props, "flstkennz", "flstkz", "idflurst"))
-        gmk_code = _as_str(_pick(props, "gemaschl", "gmkschl", "gemarkung_schluessel"))
-        gmk_name = _as_str(_pick(props, "gemarkung", "gemarkung_name", "gmkname"))
-        flur = _as_str(_pick(props, "flurschl", "flur", "flurnr"))
-        zae = _as_str(_pick(props, "flstnrzae", "zaehler", "zae"))
-        nen = _as_str(_pick(props, "flstnrnen", "nenner", "nen"))
-        flaeche = _as_float(_pick(props, "flaeche", "amtlicheflaeche", "amtliche_flaeche"))
-        gmd_code = _as_str(_pick(props, "gmdschl", "gemeindeschl", "ags"))
-        gmd_name = _as_str(_pick(props, "gemeinde", "gemeindename"))
+        raw_kennz = _as_str(_pick(props, "flstkennz", "flstkz", "idflurst", "fsk"))
+        gmk_code = _as_str(_pick(props, "gemaschl", "gmkschl", "gemarkung_schluessel", "gmk"))
+        gmk_name = _as_str(_pick(props, "gemarkung", "gemarkung_name", "gmkname", "gmk__bez"))
+        flur = _as_str(_pick(props, "flurschl", "flur", "flurnr", "fln"))
+        zae = _as_str(_pick(props, "flstnrzae", "zaehler", "zae", "fsn__zae"))
+        nen = _as_str(_pick(props, "flstnrnen", "nenner", "nen", "fsn__nen"))
+        flaeche = _as_float(
+            _pick(props, "flaeche", "amtlicheflaeche", "amtliche_flaeche", "afl")
+        )
+        gmd_code = _as_str(_pick(props, "gmdschl", "gemeindeschl", "ags", "gem"))
+        gmd_name = _as_str(_pick(props, "gemeinde", "gemeindename", "gem__bez"))
         lage = _as_str(_pick(props, "lagebeztxt", "lagebezeichnung", "lage"))
         tn = _as_str(_pick(props, "tntxt", "nutzungsart", "nutzung"))
         updated = _as_date(_pick(props, "aktualit", "aktualitaet", "beginn", "stand"))
@@ -241,6 +244,7 @@ def _map_gebaeude(
             "gebaeudefunktion_name",
             "gebaeudefunktion",
             "funktion",
+            "gfk__bez",
             "bezgfk",
             "gfk",
             "nutzart",
@@ -251,15 +255,25 @@ def _map_gebaeude(
         _pick(
             props,
             "nutztxt",
+            "gebnutzbez",
             "nutzung",
             "bezeichnung",
+            "gfk__bez",
             "bezgfk",
             "gebaeudefunktion_kuerzel",
             "nam",
+            "name",
         )
     )
     geschosse = _as_int(
-        _pick(props, "anzahlgeschosse", "anzahlderoberirdischengeschosse", "aog", "geschosse")
+        _pick(
+            props,
+            "anzahlgeschosse",
+            "anzahlderoberirdischengeschosse",
+            "anzahlgs",
+            "aog",
+            "geschosse",
+        )
     )
     gmd_code = _as_str(_pick(props, "gmdschl", "ags", "gemeindeschluessel", "gemeinde_id", "gem"))
     if gmd_code and gmd_code.isdigit() and len(gmd_code) == 7 and land_code.startswith("0"):
@@ -307,6 +321,8 @@ def _map_nutzung(
             props,
             "nutzart",
             "nutzungsart",
+            "tn__bez",
+            "tn",
             "objektname",
             "bezfkt",
             "bezveg",

@@ -273,7 +273,7 @@ def ingest_state_layer(
     cached_paths_to_purge: list[Any] = []
     try:
         cache_subdir = (
-            settings.download_cache_dir / f"{land_code}_{layer}"
+            settings.download_cache_dir / land_code
             if settings.download_cache_dir is not None
             else None
         )

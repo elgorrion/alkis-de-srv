@@ -153,9 +153,8 @@ states:
         count_default: 10000
       katasterbezirke:
         capability: open_vector_full
-        adapter: bulk_gpkg_index
-        url: https://alkis.stac.lgln.niedersachsen.de/collections/alkis-landkreise/items
-        fallback_source: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkis_wfs_einfach
+        adapter: quadtree_wfs
+        url: https://opendata.lgln.niedersachsen.de/doorman/noauth/alkis_wfs_einfach
         feature_type: ave:KatasterBezirk
         paging: false
         count_default: 10000
